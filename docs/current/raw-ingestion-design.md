@@ -164,15 +164,80 @@ source만 조용히 제외한 채 일별 분석을 성공 처리하지 않는다
 2. Google News window collector와 fixture 테스트 — 완료
 3. Reddit API 인증 adapter와 공개 fixture — 완료
 4. Reddit window collector와 pagination·부분 수집 테스트 — 완료
-5. MinIO raw publisher와 cursor 원자적 갱신 — 구현 완료, 실제 MinIO 검증 대기
-6. `current_raw_ingestion` DAG — schedule·Airflow import 완료, 실제 Run 대기
+5. MinIO raw publisher와 cursor 원자적 갱신 — 완료, 실제 MinIO에 upload 확인(2026-09-27 shadow run)
+6. `current_raw_ingestion` DAG — 완료, Airflow import 오류 없음
 7. daily finalization의 raw completeness gate — 완료
-8. 기존 end-to-end DAG의 Kafka 이후 경로 연결
+8. 기존 end-to-end DAG의 Kafka 이후 경로 연결 — 완료(아래 2026-09-27 실행 기록 참고)
 9. scheduled·manual 날짜 결정 테스트 — 완료
-10. 실제 하루 shadow 수집 후 전날 1일 finalization 검증
+10. 실제 하루 shadow 수집 후 전날 1일 finalization 검증 — Google News는 완료(아래 기록),
+    Reddit은 실 API 인증 전까지 fixture 유지
 
 현재 `current_daily_pipeline`은 매일 00:10 KST 또는 수동 날짜 범위로 실행되어 두
 source cursor, complete manifest, events 파일과 checksum을 검사한 뒤
 `data/finalized/current/date=YYYY-MM-DD/`에 고유 `TextEvent v1`과 확정 manifest를
-원자적으로 기록한다. Kafka 이후 단계는 아직 이 DAG에 연결하지 않았으므로, 이
-확정 산출물을 downstream의 입력으로 바꾸는 작업이 다음 우선순위다.
+원자적으로 기록하고, 그 결과를 기존 Kafka bounded batch → Spark → MinIO → LLM 경로로
+그대로 흘려보낸다(`orchestration/current_processing.py`가 historical과 동일한
+`orchestration.spark_batch.prepare_kafka_run_config`를 재사용). `submit=true`는
+Reddit 실 API 검증 전까지 task 안에서 명시적으로 막아두어, LLM은 항상 dry-run만
+수행하고 실제 OpenAI 비용은 발생하지 않는다.
+
+### 2026-09-27 실제 검증 기록
+
+실제 docker compose 스택(Kafka, Spark, MinIO, Postgres, Airflow)을 띄우고
+`current_daily_pipeline`을 `source_mode=shadow`(Google News 실 RSS + Reddit
+fixture), `submit=false`로 2026-09-27 하루에 대해 수동 트리거해 검증했다.
+
+- Google News: 48개 30분 window 전부 실제 `https://news.google.com/rss/search`
+  호출, 960행 수집(일부 window는 100건 상한 도달을 manifest에 기록)
+- 최종 확정: 입력 1,152행(뉴스 960 + Reddit fixture 192) → 고유 212행, 중복 제거 정상 동작
+- Kafka 발행 212행 → Spark 처리 → MinIO에 실제 object 10개 upload(총 70,325 bytes) →
+  LLM dry-run preflight 생성(`submission_status: "dry_run"`, 실제 OpenAI 호출 없음)
+- 모든 task `success`로 종료(재시도 없이)
+- 같은 날짜를 이미 `fixture` 모드로 한 번 채운 뒤 `shadow`로 재실행하면, window별
+  cursor/manifest가 이미 `complete`라 재수집하지 않고 기존 fixture 결과를 그대로
+  씀 — source_mode는 날짜의 각 30분 window에 최초 1회만 적용된다는 뜻이라, 진짜
+  shadow 검증을 하려면 아직 손대지 않은 날짜를 골라야 한다.
+- 이 검증 과정에서 실제 버그 하나를 발견해 수정: 수동 트리거(날짜 지정)가
+  `KeyError: 'data_interval_end'`로 매번 실패하고 있었다. Airflow 3의 manual
+  DagRun은 `data_interval_end`를 context에 아예 넣지 않는데, DAG의
+  `resolve_dates()`가 `context["data_interval_end"]`로 무조건 접근해서 죽는
+  구조였다. `orchestration/current_daily.py`의 `resolve_analysis_dates()`를
+  "manual + 명시적 start/end"일 때는 `data_interval_end`를 아예 보지 않도록
+  재구성하고, DAG 쪽은 `context.get("data_interval_end")`로 바꿔 고쳤다. 회귀
+  테스트 2건을 `tests/test_current_daily_finalization.py`에 추가.
+- 대시보드 "Current 2026" 뷰도 이 실행 결과를 정상적으로 읽어 표시함을 브라우저로
+  직접 확인(`serving/dashboard.py`, `serving/snapshot.load_current_run_summaries`).
+
+Reddit 실 API 인증과 실 하루 수집은 여전히 남아 있다(fixture로 shadow/fixture 모드
+모두 대체). Airflow 스케줄(00:10 KST cron)도 실제로 자동 발화해 같은 체인이 성공하는
+것을 확인했지만, Slack 실패 알림 경로는 이 DAG에서 직접 재현하지 않았다 —
+`orchestration/error_notifications.notify_task_failure`를 historical DAG와 동일하게
+`on_failure_callback`으로만 연결해두었고, 그 함수 자체의 실제 Slack 전달은 historical
+파이프라인에서 이미 라이브로 검증된 것과 같은 코드다.
+
+### `current_raw_ingestion` DAG의 두 가지 실제 버그와 수정
+
+같은 docker compose 스택으로 `current_raw_ingestion`(매시 05분·35분 cron)도 scheduled·
+manual(명시 window)·manual(window 없음) 세 경로 전부 실제로 트리거해 검증하다가, 이
+DAG에만 있는 버그를 두 개 더 발견해 고쳤다. 둘 다 `dags/current_raw_ingestion.py`
+안에서만 인라인으로 존재하던(단위 테스트가 없던) 로직이었다.
+
+1. **Airflow 3의 zero-width data_interval.** 이 DAG의 `schedule="5,35 * * * *"`처럼
+   순수 cron 문자열은 Airflow 3의 기본 `CronTriggerTimetable`로 해석되어,
+   `data_interval_start == data_interval_end == trigger 시각`이 된다(예전
+   `CronDataIntervalTimetable`의 "이전 실행~이번 실행" 구간 개념이 아니다). 기존 코드는
+   `CollectionWindow(data_interval_start, data_interval_end)`로 window를 만들었는데
+   둘이 같은 값이라 `end must be after start`로 매번 실패했다.
+2. **pendulum + `zoneinfo.ZoneInfo` 뺄셈 버그.** 1번을 고치며
+   `data_interval_end.astimezone(KST) - timedelta(minutes=30)`로 30분 window를
+   직접 계산하도록 바꿨는데, Airflow가 넘겨주는 `pendulum.DateTime`을
+   (`zoneinfo.ZoneInfo`인) `KST`로 `astimezone`한 뒤 표준 `datetime.timedelta`를
+   빼면 결과의 tzinfo가 조용히 `None`이 되는 pendulum 쪽 상호운용성 버그를 만났다
+   (`start must include a timezone`). `datetime.fromisoformat(value.isoformat())`로
+   순수 표준 `datetime`으로 한 번 왕복시킨 뒤 빼는 방식으로 피해갔다.
+
+두 수정 모두 `orchestration/current_ingestion.py`의 새 `resolve_collection_window()`
+함수로 추출해 `tests/test_current_ingestion_orchestration.py`에 회귀 테스트를
+추가했고(manual 명시 window 우선, zero-width interval에서 고정폭 window 도출, window
+없는 manual 트리거는 명확한 에러), 3가지 실행 경로(scheduled, manual+explicit window,
+manual without window) 전부 실제 컨테이너에서 `success`로 재검증했다.

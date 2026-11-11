@@ -89,3 +89,23 @@ def load_serving_snapshots(
             continue
         snapshots.append({**value, "snapshot_path": str(path)})
     return snapshots
+
+
+def load_current_run_summaries(
+    *, data_root: Path = Path("data/airflow-output/current"), limit: int = 30
+) -> list[dict[str, Any]]:
+    if limit < 1:
+        raise ValueError("summary limit must be positive")
+    if not data_root.exists():
+        return []
+    paths = sorted(
+        data_root.rglob("current-run-summary.json"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+    values: list[dict[str, Any]] = []
+    for path in paths:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(value, dict):
+            values.append({**value, "summary_path": str(path)})
+    return values

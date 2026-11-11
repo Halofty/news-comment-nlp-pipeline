@@ -1,16 +1,42 @@
 from __future__ import annotations
 
+import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from airflow.sdk import DAG, Param, get_current_context, task
 
-from orchestration.current_daily import finalize_current_day, resolve_analysis_dates
+from orchestration.current_daily import (
+    catch_up_current_day,
+    finalize_current_day,
+    resolve_analysis_dates,
+)
 from orchestration.error_notifications import notify_task_failure
+from orchestration.current_processing import (
+    prepare_current_kafka_spark_config,
+    prepare_current_processing_payload,
+    write_current_run_summary,
+)
+from orchestration.kafka_batch import (
+    capture_topic_offsets,
+    ensure_batch_topics,
+    publish_jsonl_batch,
+    write_kafka_ledger,
+)
+from orchestration.object_storage import sync_spark_output
+from orchestration.spark_batch import (
+    run_kafka_spark_batch,
+    verify_kafka_report,
+)
+from llm_analysis.group_daily import build_group_daily_batch
 
 PROJECT_ROOT = Path("/opt/airflow/project")
 KST = ZoneInfo("Asia/Seoul")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
+KAFKA_RAW_TOPIC = os.getenv("KAFKA_RAW_TOPIC", "raw-text")
+KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "raw-text-dlq")
+SPARK_KAFKA_PACKAGE = "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.7"
 
 
 with DAG(
@@ -29,6 +55,10 @@ with DAG(
     params={
         "start_date": Param(None, type=["null", "string"], pattern="^\\d{4}-\\d{2}-\\d{2}$"),
         "end_date": Param(None, type=["null", "string"], pattern="^\\d{4}-\\d{2}-\\d{2}$"),
+        "source_mode": Param(
+            "fixture", type="string", enum=["fixture", "shadow", "live"]
+        ),
+        "submit": Param(False, type="boolean"),
     },
     tags=["current", "daily", "finalization"],
 ) as dag:
@@ -38,14 +68,146 @@ with DAG(
         context = get_current_context()
         run_type = str(context["dag_run"].run_type).casefold()
         return resolve_analysis_dates(
-            data_interval_end=context["data_interval_end"],
+            data_interval_end=context.get("data_interval_end"),
             scheduled="scheduled" in run_type,
             start_date=context["params"].get("start_date"),
             end_date=context["params"].get("end_date"),
         )
 
-    @task(task_id="finalize_current_day")
-    def finalize_day(value: str) -> dict:
-        return finalize_current_day(project_root=PROJECT_ROOT, analysis_date=date.fromisoformat(value))
+    @task(task_id="catch_up_and_finalize_current_day")
+    def catch_up_and_finalize_day(value: str) -> dict:
+        source_mode = str(get_current_context()["params"]["source_mode"])
+        selected_date = date.fromisoformat(value)
+        catch_up = catch_up_current_day(
+            project_root=PROJECT_ROOT,
+            analysis_date=selected_date,
+            source_mode=source_mode,
+        )
+        finalized = finalize_current_day(
+            project_root=PROJECT_ROOT, analysis_date=selected_date
+        )
+        return {"catch_up": catch_up, "finalized": finalized}
 
-    finalize_day.expand(value=resolve_dates())
+    @task(task_id="prepare_current_processing")
+    def prepare_processing(finalization: dict) -> dict:
+        context = get_current_context()
+        if bool(context["params"]["submit"]):
+            raise ValueError(
+                "current submit=true is disabled until Reddit live-data validation; "
+                "use submit=false to validate the complete local pipeline"
+            )
+        return prepare_current_processing_payload(
+            project_root=PROJECT_ROOT,
+            finalization=finalization,
+            airflow_run_id=str(context["run_id"]),
+        )
+
+    @task(task_id="prepare_kafka_topics")
+    def prepare_topics() -> dict:
+        return ensure_batch_topics(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS, partitions=3)
+
+    @task(task_id="capture_kafka_start_offsets")
+    def capture_start(payload: dict) -> dict:
+        return {
+            **payload,
+            "kafka_starting_offsets": capture_topic_offsets(
+                KAFKA_BOOTSTRAP_SERVERS, KAFKA_RAW_TOPIC
+            ),
+        }
+
+    @task(task_id="publish_to_kafka")
+    def publish_kafka(payload: dict) -> dict:
+        context = get_current_context()
+        publication = publish_jsonl_batch(
+            project_root=PROJECT_ROOT,
+            input_file=payload["input_file"],
+            bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+            topic=KAFKA_RAW_TOPIC,
+            pipeline_run_id=str(context["run_id"]),
+            analysis_date=payload["analysis_date"],
+        )
+        if int(publication["published_rows"]) != int(payload["expected_rows"]):
+            raise RuntimeError("Kafka publication count differs from finalized rows")
+        return {**payload, "kafka_publication": publication}
+
+    @task(task_id="capture_kafka_end_offsets")
+    def capture_end(payload: dict) -> dict:
+        ending = capture_topic_offsets(KAFKA_BOOTSTRAP_SERVERS, KAFKA_RAW_TOPIC)
+        ledger = write_kafka_ledger(
+            project_root=PROJECT_ROOT,
+            run_directory=payload["run_directory"],
+            publication=payload["kafka_publication"],
+            starting_offsets=payload["kafka_starting_offsets"],
+            ending_offsets=ending,
+        )
+        return {**payload, "kafka_ledger": ledger}
+
+    @task(task_id="prepare_kafka_spark")
+    def prepare_spark(payload: dict) -> dict:
+        return prepare_current_kafka_spark_config(
+            project_root=PROJECT_ROOT,
+            payload=payload,
+            airflow_run_id=str(get_current_context()["run_id"]),
+            kafka_ledger=payload["kafka_ledger"],
+            kafka_bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+            kafka_dlq_topic=KAFKA_DLQ_TOPIC,
+            spark_kafka_package=SPARK_KAFKA_PACKAGE,
+        )
+
+    @task(task_id="run_kafka_spark_batch")
+    def run_spark(payload: dict) -> dict:
+        report_path = run_kafka_spark_batch(payload["spark_config"])
+        return {**payload, "spark_report_path": report_path}
+
+    @task(task_id="verify_kafka_spark_accounting")
+    def verify_spark(payload: dict) -> dict:
+        verification = verify_kafka_report(
+            project_root=PROJECT_ROOT,
+            report_path=payload["spark_report_path"],
+        )
+        return {**payload, "verification": verification}
+
+    @task(task_id="store_processed_in_minio")
+    def store_minio(payload: dict) -> dict:
+        result = sync_spark_output(
+            project_root=PROJECT_ROOT,
+            spark_config=payload["spark_config"],
+            spark_verification=payload["verification"],
+            enabled=True,
+        )
+        return {**payload, "minio": result}
+
+    @task(task_id="build_current_llm_dry_run")
+    def build_llm_dry_run(payload: dict) -> dict:
+        output_root = PROJECT_ROOT / payload["run_directory"] / "llm"
+        report = build_group_daily_batch(
+            input_path=PROJECT_ROOT / payload["spark_config"]["output_path"] / "events",
+            config_path=PROJECT_ROOT / "config/analysis-groups.yaml",
+            selected_groups=["economy"],
+            analysis_date=date.fromisoformat(payload["analysis_date"]),
+            request_path=output_root / "requests.jsonl",
+            manifest_path=output_root / "manifest.jsonl",
+            report_path=output_root / "preflight.json",
+            model=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
+            max_output_tokens=900,
+        )
+        return {**payload, "llm": {**report, "submission_status": "dry_run"}}
+
+    @task(task_id="write_current_run_summary")
+    def write_summary(payload: dict) -> dict:
+        return write_current_run_summary(project_root=PROJECT_ROOT, payload=payload)
+
+    dates = resolve_dates()
+    finalizations = catch_up_and_finalize_day.expand(value=dates)
+    processing = prepare_processing.expand(finalization=finalizations)
+    topics = prepare_topics()
+    starts = capture_start.expand(payload=processing)
+    topics >> starts
+    published = publish_kafka.expand(payload=starts)
+    bounded = capture_end.expand(payload=published)
+    configured = prepare_spark.expand(payload=bounded)
+    ran = run_spark.expand(payload=configured)
+    verified = verify_spark.expand(payload=ran)
+    stored = store_minio.expand(payload=verified)
+    llm_ready = build_llm_dry_run.expand(payload=stored)
+    write_summary.expand(payload=llm_ready)

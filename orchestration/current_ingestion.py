@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from collectors.current.google_news import collect_google_news_window
-from collectors.current.models import CollectionManifest, CollectionWindow
+from collectors.current.fixtures import fixture_google_news_window, fixture_reddit_window
+from collectors.current.models import KST, CollectionManifest, CollectionWindow
 from collectors.current.reddit import RedditCredentials, collect_reddit_window
 from storage.collection_cursor import FileCollectionCursorStore
 from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
+
+SOURCE_MODES = frozenset({"fixture", "shadow", "live"})
+
+
+def validate_source_mode(value: str) -> str:
+    mode = value.strip().casefold()
+    if mode not in SOURCE_MODES:
+        raise ValueError("source_mode must be fixture, shadow, or live")
+    return mode
 
 
 def _atomic_bytes(path: Path, value: bytes) -> None:
@@ -53,6 +63,51 @@ def _parse_timestamp(value: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("cursor timestamp must include a timezone")
     return parsed
+
+
+def _parse_optional_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    return _parse_timestamp(str(value))
+
+
+def resolve_collection_window(
+    *,
+    window_start: str | None,
+    window_end: str | None,
+    data_interval_end: datetime | None,
+    window_minutes: int = 30,
+) -> CollectionWindow:
+    """Resolve the raw-ingestion window for a manual or scheduled DAG trigger.
+
+    Airflow 3's default CronTriggerTimetable reports a zero-width data_interval
+    (data_interval_start == data_interval_end == trigger time) for a plain
+    cron-string schedule, so a scheduled run's window cannot be read off
+    data_interval_start -- it is derived here from data_interval_end and this
+    DAG's own fixed cadence instead. A manual trigger without explicit
+    window_start/window_end also omits data_interval_end entirely in Airflow 3,
+    which must fail with a clear message rather than a bare KeyError.
+    """
+    manual_start = _parse_optional_timestamp(window_start)
+    manual_end = _parse_optional_timestamp(window_end)
+    if (manual_start is None) != (manual_end is None):
+        raise ValueError("window_start and window_end must be provided together")
+    if manual_start is not None and manual_end is not None:
+        return CollectionWindow(manual_start, manual_end)
+    if data_interval_end is None:
+        raise ValueError(
+            "manual runs without window_start/window_end need a scheduled "
+            "data_interval_end; pass window_start and window_end explicitly"
+        )
+    if data_interval_end.tzinfo is None or data_interval_end.utcoffset() is None:
+        raise ValueError("data_interval_end must include a timezone")
+    # Airflow's context passes a pendulum.DateTime. Subtracting a stdlib
+    # timedelta from one whose tzinfo is a zoneinfo.ZoneInfo (rather than
+    # pendulum's own Timezone) silently drops tzinfo on the result, so the
+    # value is round-tripped through isoformat() into a plain stdlib
+    # datetime first, where timedelta arithmetic behaves normally.
+    end = datetime.fromisoformat(data_interval_end.astimezone(KST).isoformat())
+    return CollectionWindow(end - timedelta(minutes=window_minutes), end)
 
 
 def _effective_window(
@@ -106,11 +161,19 @@ def _finalize_source(
             "cursor_advanced": False,
             "published": published,
         }
-    cursor = cursor_store.advance(
-        source=source,
-        window_end=manifest.window.end,
-        metadata={"manifest_path": str(manifest_path)},
-    )
+    existing_cursor = cursor_store.load(source)
+    cursor_advanced = True
+    if existing_cursor is not None and _parse_timestamp(
+        str(existing_cursor["window_end"])
+    ) >= manifest.window.end_utc:
+        cursor = existing_cursor
+        cursor_advanced = False
+    else:
+        cursor = cursor_store.advance(
+            source=source,
+            window_end=manifest.window.end,
+            metadata={"manifest_path": str(manifest_path)},
+        )
     cursor_path = cursor_store.path_for(source)
     cursor_publication = publish_artifact_if_enabled(cursor_path)
     if cursor_publication is not None:
@@ -120,7 +183,7 @@ def _finalize_source(
         "status": manifest.status,
         "manifest_path": str(manifest_path),
         "cursor": cursor,
-        "cursor_advanced": True,
+        "cursor_advanced": cursor_advanced,
         "published": published,
     }
 
@@ -130,14 +193,20 @@ def collect_google_news_raw(
     project_root: Path,
     requested_window: CollectionWindow,
     session: Any | None = None,
+    source_mode: str = "live",
 ) -> dict[str, Any]:
+    mode = validate_source_mode(source_mode)
     cursor_store = FileCollectionCursorStore(
         project_root / "data/raw/current/_state"
     )
     window = _effective_window(
         requested_window, cursor=cursor_store.load("google_news")
     )
-    result = collect_google_news_window(window, session=session)
+    result = (
+        fixture_google_news_window(window)
+        if mode == "fixture"
+        else collect_google_news_window(window, session=session)
+    )
     directory = _window_directory(project_root, "google-news", window)
     raw_paths: list[Path] = []
     for index, raw in enumerate(result.raw_responses, start=1):
@@ -160,6 +229,7 @@ def collect_google_news_raw(
             "events_path": str(events_path),
             "normalized": result.manifest.normalized,
             "window": window.to_dict(),
+            "source_mode": mode,
         }
     )
     return finalized
@@ -171,15 +241,21 @@ def collect_reddit_raw(
     requested_window: CollectionWindow,
     credentials: RedditCredentials | None = None,
     session: Any | None = None,
+    source_mode: str = "live",
 ) -> dict[str, Any]:
+    mode = validate_source_mode(source_mode)
     cursor_store = FileCollectionCursorStore(
         project_root / "data/raw/current/_state"
     )
     window = _effective_window(requested_window, cursor=cursor_store.load("reddit"))
-    result = collect_reddit_window(
-        window,
-        credentials=credentials or RedditCredentials.from_env(),
-        session=session,
+    result = (
+        fixture_reddit_window(window)
+        if mode in {"fixture", "shadow"}
+        else collect_reddit_window(
+            window,
+            credentials=credentials or RedditCredentials.from_env(),
+            session=session,
+        )
     )
     directory = _window_directory(project_root, "community/provider=reddit", window)
     raw_path = directory / "response.jsonl"
@@ -200,6 +276,7 @@ def collect_reddit_raw(
             "events_path": str(events_path),
             "normalized": result.manifest.normalized,
             "window": window.to_dict(),
+            "source_mode": mode,
         }
     )
     return finalized

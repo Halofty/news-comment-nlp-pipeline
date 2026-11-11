@@ -53,11 +53,11 @@ Google News와 커뮤니티 raw 데이터는 당일 30분마다 함께 수집한
 | 0 | historical/current 문서와 Git 경계 정리 | 브랜치·문서 인덱스·2012 실행 기록 경로가 분리됨 | 완료 |
 | 1 | current 데이터 정책 확정 | KST, 30분 수집, 00:10 D-1 확정, economy 뉴스와 Reddit 4개 MVP 결정; Reddit 보존·삭제 조건은 API 검증 직전 확인 | 완료 |
 | 2 | collector 공통 interface 정의 | window·manifest·source cursor와 원자적 파일 저장 단위 테스트 | 완료 |
-| 3 | Google News current collector 보강 | economy snapshot·URL dedup·정확한 게시 시각 fixture; 실제 shadow 수집 필요 | 진행 중 |
-| 4 | Reddit current collector 구현 | 4개·OAuth·pagination·부분 수집·작성자 제거 fixture; 실제 인증 실행 필요 | 진행 중 |
-| 5 | current 일별 DAG 연결 | raw ingestion과 completeness gate·일별 확정 구현; 기존 Kafka 이후 경로 연결 필요 | 진행 중 |
-| 6 | D-1 자동 실행 | 00:10 KST schedule·수동 날짜 범위·멱등 확정 구현; 실제 Airflow/Slack 검증 필요 | 진행 중 |
-| 7 | dashboard current view | 최근 7·30일, source 건수·수집 지연·확정 상태 표시 | 예정 |
+| 3 | Google News current collector 보강 | economy snapshot·URL dedup·정확한 게시 시각 fixture; 실제 shadow 수집 필요 | 완료(2026-09-27 실 RSS shadow 수집 검증, [상세](../current/raw-ingestion-design.md#2026-09-27-실제-검증-기록)) |
+| 4 | Reddit current collector 구현 | 4개·OAuth·pagination·부분 수집·작성자 제거 fixture; 실제 인증 실행 필요 | 진행 중(fixture까지 완료, 실 인증은 보류) |
+| 5 | current 일별 DAG 연결 | raw ingestion과 completeness gate·일별 확정 구현; 기존 Kafka 이후 경로 연결 필요 | 완료(실 Kafka→Spark→MinIO→LLM dry-run 전체 체인 live 검증) |
+| 6 | D-1 자동 실행 | 00:10 KST schedule·수동 날짜 범위·멱등 확정 구현; 실제 Airflow/Slack 검증 필요 | 부분 완료(00:10 cron 자동 발화·수동 backfill 모두 live 검증; `current_raw_ingestion`의 30분 cron도 live 검증하며 Airflow 3 zero-width data_interval·pendulum tzinfo 버그 2건을 발견·수정, [상세](../current/raw-ingestion-design.md#current_raw_ingestion-dag의-두-가지-실제-버그와-수정); Slack 실패 경로는 historical과 동일 함수 재사용만 확인, 이 DAG에서 직접 재현은 안 함) |
+| 7 | dashboard current view | 최근 7·30일, source 건수·수집 지연·확정 상태 표시 | 완료(브라우저로 실제 실행 결과 렌더링 확인) |
 | 8 | 당일 provisional 확장 | 확정 결과와 분리된 저장·표시·재확정 정책 검증 | 후속 |
 
 한 번에 하나의 단계만 진행 중으로 표시한다. 코드, 자동 테스트, 실제 소규모 실행 결과와
@@ -65,7 +65,9 @@ Google News와 커뮤니티 raw 데이터는 당일 30분마다 함께 수집한
 
 Reddit API 자격증명 발급과 실호출은 구현 선행조건이 아니다. fixture와 로컬 raw로
 나머지 경로를 먼저 완성하고, 실제 하루 shadow 수집 직전에 앱 등록·약관 확인·소량
-read-only 검증을 수행한다.
+read-only 검증을 수행한다. 2026-09-27 검증에서 Reddit을 제외한 나머지 경로(수집→
+확정→Kafka→Spark→MinIO→LLM dry-run→dashboard)는 전부 실제로 동작을 확인했다 —
+남은 것은 Reddit 실 인증 자체와, 그 인증이 끝난 뒤 `submit=true`를 여는 결정뿐이다.
 
 ## 5. 먼저 결정할 데이터 정책
 

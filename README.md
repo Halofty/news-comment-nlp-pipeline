@@ -9,8 +9,11 @@
 > 전환 범위와 완료 조건은 [2026 전환 계획](docs/planning/current-data-2026-migration.md)을 따릅니다.
 > current MVP는 Google News `economy`와 경제·사회 Reddit 4개만 대상으로 하며,
 > 안정화 후 기존 계획의 21개 subreddit 범위로 단계적으로 확장합니다.
-> 현재 raw 반복 수집과 D-1 completeness/finalization 코드는 구현됐으며, Reddit
-> 실인증·하루 shadow run과 기존 Kafka 이후 경로 연결은 남아 있습니다.
+> raw 반복 수집, D-1 completeness/finalization과 기존 Kafka → Spark → MinIO → LLM
+> dry-run 경로 연결까지 구현 및 실제 live 검증(2026-09-27 Google News shadow 수집,
+> [상세 기록](docs/current/raw-ingestion-design.md#2026-09-27-실제-검증-기록))을 마쳤습니다.
+> 남은 것은 Reddit 실인증과, 그 이후 실제 OpenAI 제출(`submit=true`)을 여는
+> 결정뿐입니다.
 
 ## 무엇을 해결하는가
 

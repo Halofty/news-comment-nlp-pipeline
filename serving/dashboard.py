@@ -7,7 +7,7 @@ import streamlit as st
 
 from serving.presentation import format_analysis_rows
 from serving.repository import DEFAULT_ANALYSIS_ROW_LIMIT, load_dashboard_data
-from serving.snapshot import load_serving_snapshots
+from serving.snapshot import load_current_run_summaries, load_serving_snapshots
 
 
 DEFAULT_DSN = "postgresql://news_pipeline:news_pipeline_dev@postgres:5432/news_pipeline"
@@ -28,6 +28,11 @@ def _load_snapshots(root: str) -> list[dict]:
     return load_serving_snapshots(data_root=Path(root))
 
 
+@st.cache_data(ttl=15)
+def _load_current_summaries(root: str, limit: int) -> list[dict]:
+    return load_current_run_summaries(data_root=Path(root), limit=limit)
+
+
 def main() -> None:
     st.set_page_config(page_title="News & Comment NLP", page_icon="📊", layout="wide")
     st.title("뉴스·댓글 NLP 파이프라인")
@@ -35,6 +40,15 @@ def main() -> None:
 
     dsn = os.getenv("POSTGRES_DSN", DEFAULT_DSN)
     snapshot_root = os.getenv("SERVING_SNAPSHOT_ROOT", "data/airflow-output")
+    current_summary_root = os.getenv(
+        "CURRENT_SUMMARY_ROOT", "data/airflow-output/current"
+    )
+    data_scope = st.sidebar.selectbox(
+        "데이터 범위",
+        options=["Current 2026", "Historical 2012"],
+        index=0,
+        help="Current 결과와 2012 archive 검증 결과를 섞지 않습니다.",
+    )
     version_labels = {
         "v3 (현재 감정·tone 분석)": "v3",
         "v2 (양극화 분석)": "v2",
@@ -61,11 +75,12 @@ def main() -> None:
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
 
-    try:
-        data = _load_database(dsn, analysis_version, analysis_row_limit)
-    except Exception as error:
-        st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
-        data = None
+    data = None
+    if data_scope == "Historical 2012":
+        try:
+            data = _load_database(dsn, analysis_version, analysis_row_limit)
+        except Exception as error:
+            st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
 
     if data is not None:
         st.caption(f"표시 중인 분석 버전: {selected_version_label}")
@@ -110,6 +125,25 @@ def main() -> None:
         )
         with st.expander("Batch 실행 내역"):
             st.dataframe(data["batches"], width="stretch", hide_index=True)
+
+    if data_scope == "Current 2026":
+        st.subheader("Current 일별 실행")
+        current = _load_current_summaries(current_summary_root, analysis_row_limit)
+        if not current:
+            st.info("아직 current-run-summary.json이 없습니다. fixture DAG를 실행해 주세요.")
+        else:
+            latest_current = current[0]
+            source_rows = latest_current.get("source_rows") or {}
+            columns = st.columns(5)
+            columns[0].metric("분석 날짜", str(latest_current.get("analysis_date")))
+            columns[1].metric("Source mode", str(latest_current.get("source_mode")))
+            columns[2].metric("뉴스", f"{int(source_rows.get('google_news', 0)):,}건")
+            columns[3].metric("Reddit", f"{int(source_rows.get('reddit', 0)):,}건")
+            columns[4].metric(
+                "LLM 상태",
+                str((latest_current.get("llm") or {}).get("submission_status", "unknown")),
+            )
+            st.dataframe(current, width="stretch", hide_index=True)
 
     st.subheader("Airflow end-to-end 실행 snapshot")
     snapshots = _load_snapshots(snapshot_root)

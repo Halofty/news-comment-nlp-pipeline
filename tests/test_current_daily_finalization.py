@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from core.events import stable_event_id
-from orchestration.current_daily import finalize_current_day, resolve_analysis_dates
+from orchestration.current_daily import (
+    catch_up_current_day,
+    finalize_current_day,
+    missing_collection_windows,
+    resolve_analysis_dates,
+)
 from storage.collection_cursor import FileCollectionCursorStore
 
 
@@ -83,6 +88,23 @@ def test_manual_date_range_expands_inclusive_dates() -> None:
     ) == ["2026-09-20", "2026-09-21", "2026-09-22"]
 
 
+def test_manual_date_range_does_not_require_data_interval_end() -> None:
+    """Regression: Airflow 3 omits data_interval_end from context entirely for a
+    manual trigger, so ``context.get("data_interval_end")`` yields None. An explicit
+    start_date/end_date must resolve without ever touching that value."""
+    assert resolve_analysis_dates(
+        data_interval_end=None,
+        scheduled=False,
+        start_date="2026-09-20",
+        end_date="2026-09-22",
+    ) == ["2026-09-20", "2026-09-21", "2026-09-22"]
+
+
+def test_manual_run_without_explicit_dates_still_requires_data_interval_end() -> None:
+    with pytest.raises(ValueError, match="data_interval_end"):
+        resolve_analysis_dates(data_interval_end=None, scheduled=False)
+
+
 def test_finalization_filters_kst_day_and_is_idempotent(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
     shared = _event("web_news", "shared", "2026-09-23T12:00:00Z")
@@ -136,3 +158,34 @@ def test_finalization_fails_closed_for_collection_gap(tmp_path, monkeypatch) -> 
 
     with pytest.raises(RuntimeError, match="google_news collection gap"):
         finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
+
+
+def test_fixture_catch_up_fills_day_and_finalizes_without_api_keys(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
+    selected = date(2026, 9, 23)
+
+    assert len(
+        missing_collection_windows(
+            project_root=tmp_path,
+            analysis_date=selected,
+            source="reddit",
+            interval_minutes=720,
+        )
+    ) == 2
+
+    catch_up = catch_up_current_day(
+        project_root=tmp_path,
+        analysis_date=selected,
+        source_mode="fixture",
+        interval_minutes=720,
+    )
+    finalized = finalize_current_day(
+        project_root=tmp_path,
+        analysis_date=selected,
+    )
+
+    assert catch_up["collected_windows"] == {"google_news": 2, "reddit": 2}
+    assert finalized["source_rows"] == {"google_news": 2, "reddit": 8}
+    assert finalized["stored_rows"] == 10

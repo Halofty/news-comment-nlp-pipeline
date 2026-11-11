@@ -5,7 +5,11 @@ import sys
 from types import SimpleNamespace
 
 from serving.repository import load_dashboard_data
-from serving.snapshot import build_serving_snapshot, load_serving_snapshots
+from serving.snapshot import (
+    build_serving_snapshot,
+    load_current_run_summaries,
+    load_serving_snapshots,
+)
 
 
 class _Cursor:
@@ -197,3 +201,19 @@ def test_serving_snapshot_reads_persisted_spark_report(tmp_path, monkeypatch) ->
     assert load_serving_snapshots(data_root=tmp_path / "data", limit=1)[0][
         "input_rows"
     ] == 100
+
+
+def test_current_run_summaries_are_loaded_separately(tmp_path) -> None:
+    root = tmp_path / "data/airflow-output/current"
+    older = root / "date=2026-09-22/run/current-run-summary.json"
+    latest = root / "date=2026-09-23/run/current-run-summary.json"
+    older.parent.mkdir(parents=True)
+    latest.parent.mkdir(parents=True)
+    older.write_text(json.dumps({"analysis_date": "2026-09-22"}), encoding="utf-8")
+    latest.write_text(json.dumps({"analysis_date": "2026-09-23"}), encoding="utf-8")
+    latest.touch()
+
+    rows = load_current_run_summaries(data_root=root, limit=1)
+
+    assert rows[0]["analysis_date"] == "2026-09-23"
+    assert "current-run-summary.json" in rows[0]["summary_path"]

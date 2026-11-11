@@ -6,8 +6,10 @@
 전날 데이터를 확정해 경제·사회 분야의 감정·양극화·세부 정서·토픽을 분석한다.
 
 현재 단계는 2012 archive 기반 v1의 처리 구조를 재사용하는 v2 전환 작업이다. collector,
-반복 raw 수집 DAG와 D-1 확정 DAG는 구현했지만 실제 API shadow run과 Kafka 이후 연결은
-남아 있다. 아래 상태는 공통 README의 2012 실행 결과와 구분한다.
+반복 raw 수집 DAG, D-1 확정 DAG와 기존 Kafka → Spark → MinIO → LLM dry-run 경로 연결까지
+구현·live 검증을 마쳤다(2026-09-27 Google News shadow 수집, [상세](raw-ingestion-design.md#2026-09-27-실제-검증-기록)).
+남은 것은 Reddit 실 API 인증과 그 이후 `submit=true` 결정뿐이다. 아래 상태는 공통
+README의 2012 실행 결과와 구분한다.
 
 ## MVP 수집 범위
 
@@ -80,26 +82,29 @@ collector를 별도 adapter로 추가한다.
 | 0 | historical/current 브랜치·문서 경계 | 완료 |
 | 1 | KST·30분 수집·00:10 D-1 확정 정책 | 완료 |
 | 2 | collection window·manifest·cursor 계약 | 코드·단위 검증 완료 |
-| 3 | Google News economy window collector | fixture 완료·실제 수집 대기 |
-| 4 | Reddit 4개 subreddit API collector | fixture 완료·API 인증 실행 대기 |
-| 5 | MinIO raw 저장과 completeness gate | 구현·fixture 검증 완료, 실제 MinIO 검증 대기 |
-| 6 | `current_raw_ingestion` DAG | schedule·import 검증·실제 Run 대기 |
-| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | 구현·단위 검증 완료, 실제 Run 대기 |
-| 8 | 실제 하루 shadow 수집과 end-to-end 검증 | 예정 |
+| 3 | Google News economy window collector | 완료(실제 RSS shadow 수집 live 검증) |
+| 4 | Reddit 4개 subreddit API collector | 코드 완료, API 인증 실행 대기 |
+| 5 | MinIO raw 저장과 completeness gate | 완료(실제 MinIO upload 확인) |
+| 6 | `current_raw_ingestion` DAG | 완료(schedule 자동 발화·live 검증) |
+| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | 완료(기존 Kafka→Spark→MinIO→LLM dry-run 경로 연결까지 live 검증) |
+| 8 | 실제 하루 shadow 수집과 end-to-end 검증 | Google News 완료, Reddit은 인증 대기로 fixture 유지 |
 
 전체 완료 조건은 [2026 전환 계획](../planning/current-data-2026-migration.md)에 있다.
 
 ### 현재 구현 파일
 
 ```text
-collectors/current/models.py       window·manifest 계약
-collectors/current/google_news.py  Google News economy snapshot
-collectors/current/reddit.py       Reddit OAuth·4개 subreddit pagination
-storage/collection_cursor.py       원자적 source cursor
-orchestration/current_ingestion.py raw·event·manifest·MinIO 게시
-orchestration/current_daily.py    completeness gate·KST 일별 확정
-dags/current_raw_ingestion.py      매시 05분·35분 Airflow DAG
-dags/current_daily_pipeline.py     매일 00:10 D-1·수동 범위 확정 DAG
+collectors/current/models.py         window·manifest 계약
+collectors/current/google_news.py    Google News economy snapshot
+collectors/current/reddit.py         Reddit OAuth·4개 subreddit pagination
+collectors/current/fixtures.py       fixture/shadow 모드용 결정적 fixture
+storage/collection_cursor.py         원자적 source cursor
+storage/current_retention.py         raw window 보존기간 정리·event tombstone(아직 DAG 미연결)
+orchestration/current_ingestion.py   raw·event·manifest·MinIO 게시
+orchestration/current_daily.py       completeness gate·KST 일별 확정
+orchestration/current_processing.py  확정 partition → Kafka bounded batch config 변환
+dags/current_raw_ingestion.py        매시 05분·35분 Airflow DAG
+dags/current_daily_pipeline.py       매일 00:10 D-1·수동 범위 확정 + Kafka 이후 경로 DAG
 ```
 
 Reddit 실제 실행에는 로컬 `.env`에 다음 값이 필요하다.
@@ -110,10 +115,11 @@ REDDIT_CLIENT_SECRET=
 REDDIT_USER_AGENT=news-comment-nlp-pipeline/0.2 by-your-reddit-account
 ```
 
-실제 키는 Git에 저장하지 않는다. Reddit 앱 등록과 실호출은 shadow run 직전에 수행한다.
-현재 current 전용 테스트 14건이 통과했다. 전체 회귀 테스트는 비-Spark를 포함해
-`183 passed, 1 skipped`이며, Spark 3건은 제한된 실행 환경의 로컬 socket 생성 차단으로
-실행되지 않았다. 이전 호스트 검증에서는 같은 Spark 테스트가 통과했다.
+실제 키는 Git에 저장하지 않는다. Reddit 앱 등록과 실호출은 이후 단계에서 수행한다.
+현재 current 전용 테스트 29건이 통과했다. 전체 회귀 테스트는 `198 passed, 1 skipped`이며,
+Spark 관련 3건은 이 실행 환경이 Python 3.11이 아니라서 겪는 PySpark cloudpickle
+비호환 때문에 실패한다([.python-version](../../.python-version) 참고) — Python 3.11
+환경(예: 이 프로젝트의 Airflow 컨테이너)에서는 통과한다.
 
 `current_daily_pipeline`은 source cursor가 대상 날짜의 다음 자정까지 도달했는지,
 겹치는 모든 manifest가 `complete`인지, 각 events 파일이 존재하는지를 fail-closed로
@@ -126,8 +132,11 @@ data/finalized/current/date=YYYY-MM-DD/
 └── manifest.json
 ```
 
-동일 날짜를 재실행하면 같은 event 순서와 checksum을 유지한다. 아직 이 파일을
-Kafka→Spark→LLM 경로에 자동 전달하지는 않는다.
+동일 날짜를 재실행하면 같은 event 순서와 checksum을 유지한다. 이 파일은 같은 DAG 안에서
+기존 Kafka bounded batch → Spark → MinIO → LLM dry-run 경로로 바로 이어지며(`submit=true`는
+Reddit 실 인증 전까지 막혀 있어 실제 OpenAI 비용은 발생하지 않는다), Streamlit 대시보드의
+"Current 2026" 뷰에서 그 실행 결과(`data/airflow-output/current/**/current-run-summary.json`)를
+바로 확인할 수 있다.
 
 ## 확장 순서
 

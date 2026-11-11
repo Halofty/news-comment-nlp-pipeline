@@ -9,6 +9,7 @@ import requests
 
 from collectors.current.models import CollectionManifest, CollectionWindow
 from core.events import stable_event_id, utc_now_iso
+from core.text_quality import analyze_text_quality
 
 DEFAULT_SUBREDDITS = ("Economics", "business", "TrueReddit", "changemyview")
 TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
@@ -80,7 +81,10 @@ def _to_event(data: Mapping[str, Any], *, collected_at: str) -> dict[str, Any] |
     comment_id = str(data.get("id") or "").strip()
     body = str(data.get("body") or "").strip()
     created = data.get("created_utc")
-    if not comment_id or not body or body in {"[deleted]", "[removed]"} or created is None:
+    if not comment_id or not body or created is None:
+        return None
+    quality = analyze_text_quality(body)
+    if quality.quality_status in {"reject", "quarantine"}:
         return None
     event_time = datetime.fromtimestamp(float(created), tz=timezone.utc)
     permalink = str(data.get("permalink") or "").strip()
@@ -92,7 +96,7 @@ def _to_event(data: Mapping[str, Any], *, collected_at: str) -> dict[str, Any] |
         "collected_at": collected_at,
         "language": "unknown",
         "title": None,
-        "text": body,
+        "text": quality.text_clean,
         "url": f"https://www.reddit.com{permalink}" if permalink else None,
         "community": str(data.get("subreddit") or "") or None,
         "engagement": int(data.get("score") or 0),
@@ -102,6 +106,9 @@ def _to_event(data: Mapping[str, Any], *, collected_at: str) -> dict[str, Any] |
             "controversiality": int(data.get("controversiality") or 0),
             "edited": bool(data.get("edited", False)),
             "collection_scope": "current_reddit_comments",
+            "quality_policy_version": quality.quality_policy_version,
+            "quality_status": quality.quality_status,
+            "quality_flags": list(quality.quality_flags),
         },
     }
 
@@ -131,6 +138,7 @@ def collect_reddit_window(
     unique: dict[str, dict[str, Any]] = {}
     received = rejected = duplicates = requests_made = 0
     truncated_subreddits: list[str] = []
+    rate_limits: list[dict[str, str]] = []
 
     for subreddit in subreddits:
         after: str | None = None
@@ -147,6 +155,17 @@ def collect_reddit_window(
             )
             response.raise_for_status()
             requests_made += 1
+            headers_map = getattr(response, "headers", {}) or {}
+            rate_limits.append(
+                {
+                    key: str(headers_map.get(key, ""))
+                    for key in (
+                        "x-ratelimit-used",
+                        "x-ratelimit-remaining",
+                        "x-ratelimit-reset",
+                    )
+                }
+            )
             payload = response.json()
             children = payload.get("data", {}).get("children", [])
             if not isinstance(children, list):
@@ -200,7 +219,7 @@ def collect_reddit_window(
             "subreddits": list(subreddits),
             "truncated_subreddits": truncated_subreddits,
             "raw_rows_exclude_author_fields": True,
+            "rate_limits": rate_limits,
         },
     )
     return RedditWindowResult(tuple(raw_rows), tuple(unique.values()), manifest)
-

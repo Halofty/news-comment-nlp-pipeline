@@ -11,6 +11,8 @@ from core.events import parse_event_time, validate_event
 from storage.collection_cursor import FileCollectionCursorStore
 from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
+from collectors.current.models import CollectionWindow
+from orchestration.current_ingestion import collect_google_news_raw, collect_reddit_raw
 
 KST = ZoneInfo("Asia/Seoul")
 CURRENT_SOURCES = ("google_news", "reddit")
@@ -18,28 +20,34 @@ CURRENT_SOURCES = ("google_news", "reddit")
 
 def resolve_analysis_dates(
     *,
-    data_interval_end: datetime,
+    data_interval_end: datetime | None,
     scheduled: bool,
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> list[str]:
-    """Resolve deterministic KST dates for scheduled runs and manual backfills."""
-    if data_interval_end.tzinfo is None or data_interval_end.utcoffset() is None:
-        raise ValueError("data_interval_end must include a timezone")
-    if scheduled:
-        return [(data_interval_end.astimezone(KST).date() - timedelta(days=1)).isoformat()]
+    """Resolve deterministic KST dates for scheduled runs and manual backfills.
+
+    A manual trigger with an explicit start_date/end_date never needs
+    data_interval_end -- Airflow 3 omits that context key entirely for
+    manual runs, so it must stay optional and unchecked on this branch.
+    """
     if bool(start_date) != bool(end_date):
         raise ValueError("start_date and end_date must be provided together")
-    if not start_date:
-        return [(data_interval_end.astimezone(KST).date() - timedelta(days=1)).isoformat()]
-    try:
-        first = date.fromisoformat(str(start_date))
-        last = date.fromisoformat(str(end_date))
-    except ValueError as error:
-        raise ValueError("start_date and end_date must use YYYY-MM-DD") from error
-    if last < first:
-        raise ValueError("end_date must be on or after start_date")
-    return [(first + timedelta(days=offset)).isoformat() for offset in range((last - first).days + 1)]
+    if not scheduled and start_date:
+        try:
+            first = date.fromisoformat(str(start_date))
+            last = date.fromisoformat(str(end_date))
+        except ValueError as error:
+            raise ValueError("start_date and end_date must use YYYY-MM-DD") from error
+        if last < first:
+            raise ValueError("end_date must be on or after start_date")
+        return [
+            (first + timedelta(days=offset)).isoformat()
+            for offset in range((last - first).days + 1)
+        ]
+    if data_interval_end is None or data_interval_end.tzinfo is None or data_interval_end.utcoffset() is None:
+        raise ValueError("data_interval_end must include a timezone")
+    return [(data_interval_end.astimezone(KST).date() - timedelta(days=1)).isoformat()]
 
 
 def _day_bounds(analysis_date: date) -> tuple[datetime, datetime]:
@@ -80,6 +88,83 @@ def _manifest_overlaps_day(manifest: Mapping[str, Any], start: datetime, end: da
     if window_start.tzinfo is None or window_end.tzinfo is None:
         raise ValueError("manifest window must include a timezone")
     return window_start < end and window_end > start
+
+
+def missing_collection_windows(
+    *,
+    project_root: Path,
+    analysis_date: date,
+    source: str,
+    interval_minutes: int = 30,
+) -> list[CollectionWindow]:
+    if interval_minutes < 1 or 1440 % interval_minutes:
+        raise ValueError("interval_minutes must divide one day exactly")
+    start, end = _day_bounds(analysis_date)
+    complete_ranges: list[tuple[datetime, datetime]] = []
+    for path in _source_manifests(project_root, source):
+        manifest = _read_json(path)
+        if manifest.get("status") != "complete":
+            continue
+        window_start = datetime.fromisoformat(str(manifest["window_start"]))
+        window_end = datetime.fromisoformat(str(manifest["window_end"]))
+        complete_ranges.append((window_start, window_end))
+
+    missing: list[CollectionWindow] = []
+    current = start
+    step = timedelta(minutes=interval_minutes)
+    while current < end:
+        window_end = min(current + step, end)
+        covered = any(
+            known_start <= current and known_end >= window_end
+            for known_start, known_end in complete_ranges
+        )
+        if not covered:
+            missing.append(CollectionWindow(current, window_end))
+        current = window_end
+    return missing
+
+
+def catch_up_current_day(
+    *,
+    project_root: Path,
+    analysis_date: date,
+    source_mode: str,
+    interval_minutes: int = 30,
+) -> dict[str, Any]:
+    results: dict[str, list[dict[str, Any]]] = {source: [] for source in CURRENT_SOURCES}
+    for source in CURRENT_SOURCES:
+        windows = missing_collection_windows(
+            project_root=project_root,
+            analysis_date=analysis_date,
+            source=source,
+            interval_minutes=interval_minutes,
+        )
+        for window in windows:
+            if source == "google_news":
+                result = collect_google_news_raw(
+                    project_root=project_root,
+                    requested_window=window,
+                    source_mode=source_mode,
+                )
+            else:
+                result = collect_reddit_raw(
+                    project_root=project_root,
+                    requested_window=window,
+                    source_mode=source_mode,
+                )
+            if result["status"] != "complete":
+                raise RuntimeError(
+                    f"catch-up produced incomplete {source} window: {window.to_dict()}"
+                )
+            results[source].append(result)
+    return {
+        "analysis_date": analysis_date.isoformat(),
+        "source_mode": source_mode,
+        "collected_windows": {
+            source: len(source_results)
+            for source, source_results in results.items()
+        },
+    }
 
 
 def verify_daily_completeness(*, project_root: Path, analysis_date: date) -> dict[str, Any]:

@@ -104,3 +104,43 @@ def test_current_reddit_marks_page_limit_as_partial() -> None:
         "changemyview",
     ]
 
+
+def test_current_reddit_quarantines_pii_and_rejects_tombstones() -> None:
+    start = datetime(2026, 9, 23, 0, 0, tzinfo=timezone.utc)
+    end = datetime(2026, 9, 23, 0, 30, tzinfo=timezone.utc)
+
+    class _UnsafeTextSession(_Session):
+        def get(self, url, **kwargs):
+            response = super().get(url, **kwargs)
+            timestamp = self.timestamp
+            subreddit = url.split("/r/", 1)[1].split("/", 1)[0]
+            response.payload["data"]["children"] = [
+                {
+                    "data": {
+                        "id": f"deleted-{subreddit}",
+                        "body": "[deleted]",
+                        "subreddit": subreddit,
+                        "created_utc": timestamp,
+                    }
+                },
+                {
+                    "data": {
+                        "id": f"pii-{subreddit}",
+                        "body": "Contact person@example.com for details",
+                        "subreddit": subreddit,
+                        "created_utc": timestamp,
+                    }
+                },
+            ]
+            return response
+
+    result = collect_reddit_window(
+        CollectionWindow(start, end),
+        credentials=RedditCredentials("client", "secret", "test-agent"),
+        session=_UnsafeTextSession(
+            datetime(2026, 9, 23, 0, 10, tzinfo=timezone.utc).timestamp()
+        ),
+    )
+
+    assert result.events == ()
+    assert result.manifest.rejected == 8
