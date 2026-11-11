@@ -24,7 +24,7 @@ EVENT_FIELDS = frozenset(
 )
 EVENT_ID_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 SOURCE_TYPES = {"news", "comment"}
-SOURCE_NAMES = {"gdelt", "reddit", "web_news"}
+SOURCE_NAMES = {"dcinside", "gdelt", "reddit", "web_news"}
 
 
 def utc_now_iso() -> str:

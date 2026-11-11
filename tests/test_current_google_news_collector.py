@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from collectors.current.google_news import collect_google_news_window
+from collectors.current.google_news import collect_google_news_window, window_queries
 from collectors.current.models import CollectionWindow
 from core.events import validate_event
 
@@ -56,15 +56,36 @@ def test_current_google_news_collects_snapshot_and_exact_publish_time() -> None:
     assert result.manifest.rejected == 1
 
 
-def test_current_google_news_queries_both_dates_for_cross_midnight_window() -> None:
+def test_kst_day_windows_query_both_overlapping_pacific_days() -> None:
+    """Regression: KST 2026-11-10 spans Pacific 11-09 07:00 ~ 11-10 07:00, so a
+    KST-date-only query silently lost KST 00:00~17:00."""
     kst = timezone(timedelta(hours=9))
-    session = _Session()
-    collect_google_news_window(
-        CollectionWindow(
-            datetime(2026, 9, 23, 23, 35, tzinfo=kst),
-            datetime(2026, 9, 24, 0, 5, tzinfo=kst),
-        ),
-        session=session,
-    )
-    assert len(session.calls) == 2
+    now = datetime(2026, 11, 20, tzinfo=kst)
+    queries = set()
+    for hour in range(24):
+        start = datetime(2026, 11, 10, hour, tzinfo=kst)
+        _, window_queries_ = window_queries(
+            CollectionWindow(start, start + timedelta(hours=1)), ("경제",), now=now
+        )
+        queries.update(window_queries_)
+    assert queries == {
+        '("경제") after:2026-11-09 before:2026-11-10',
+        '("경제") after:2026-11-10 before:2026-11-11',
+    }
 
+
+def test_recent_window_uses_dense_recency_search() -> None:
+    kst = timezone(timedelta(hours=9))
+    window = CollectionWindow(
+        datetime(2026, 11, 11, 14, 35, tzinfo=kst),
+        datetime(2026, 11, 11, 15, 5, tzinfo=kst),
+    )
+    session = _Session()
+    result = collect_google_news_window(
+        window, session=session, now=datetime(2026, 11, 11, 15, 5, tzinfo=kst)
+    )
+    assert [call[1]["params"]["q"] for call in session.calls] == [
+        '("경제" OR "증시" OR "금리" OR "물가") when:1h'
+    ]
+    assert session.calls[0][1]["params"]["hl"] == "ko"
+    assert result.manifest.metadata["query_mode"] == "recent"

@@ -7,7 +7,11 @@ import streamlit as st
 
 from serving.presentation import format_analysis_rows
 from serving.repository import DEFAULT_ANALYSIS_ROW_LIMIT, load_dashboard_data
-from serving.snapshot import load_current_run_summaries, load_serving_snapshots
+from serving.snapshot import (
+    load_current_run_summaries,
+    load_latest_provisional,
+    load_serving_snapshots,
+)
 
 
 DEFAULT_DSN = "postgresql://news_pipeline:news_pipeline_dev@postgres:5432/news_pipeline"
@@ -31,6 +35,11 @@ def _load_snapshots(root: str) -> list[dict]:
 @st.cache_data(ttl=15)
 def _load_current_summaries(root: str, limit: int) -> list[dict]:
     return load_current_run_summaries(data_root=Path(root), limit=limit)
+
+
+@st.cache_data(ttl=15)
+def _load_provisional(root: str) -> dict | None:
+    return load_latest_provisional(data_root=Path(root))
 
 
 def main() -> None:
@@ -127,7 +136,26 @@ def main() -> None:
             st.dataframe(data["batches"], width="stretch", hide_index=True)
 
     if data_scope == "Current 2026":
-        st.subheader("Current 일별 실행")
+        st.subheader("오늘 (잠정)")
+        provisional = _load_provisional(
+            os.getenv("CURRENT_PROVISIONAL_ROOT", "data/provisional/current")
+        )
+        if provisional is None:
+            st.info("아직 오늘의 잠정 데이터가 없습니다. current_raw_ingestion DAG가 30분마다 갱신합니다.")
+        else:
+            st.warning(
+                "잠정 수치입니다. completeness 검사 전 데이터이며 다음 날 00:10 확정본으로 교체됩니다."
+            )
+            provisional_rows = provisional.get("source_rows") or {}
+            columns = st.columns(4)
+            columns[0].metric("날짜", str(provisional.get("analysis_date")))
+            columns[1].metric("수집 기준 시각", str(provisional.get("built_until", ""))[11:16])
+            columns[2].metric("뉴스", f"{int(provisional_rows.get('google_news', 0)):,}건")
+            columns[3].metric("DC인사이드", f"{int(provisional_rows.get('dcinside', 0)):,}건")
+            with st.expander("source별 수집 현황"):
+                st.json(provisional.get("sources") or {}, expanded=True)
+
+        st.subheader("Current 일별 확정 실행")
         current = _load_current_summaries(current_summary_root, analysis_row_limit)
         if not current:
             st.info("아직 current-run-summary.json이 없습니다. fixture DAG를 실행해 주세요.")
@@ -138,7 +166,7 @@ def main() -> None:
             columns[0].metric("분석 날짜", str(latest_current.get("analysis_date")))
             columns[1].metric("Source mode", str(latest_current.get("source_mode")))
             columns[2].metric("뉴스", f"{int(source_rows.get('google_news', 0)):,}건")
-            columns[3].metric("Reddit", f"{int(source_rows.get('reddit', 0)):,}건")
+            columns[3].metric("DC인사이드", f"{int(source_rows.get('dcinside', 0)):,}건")
             columns[4].metric(
                 "LLM 상태",
                 str((latest_current.get("llm") or {}).get("submission_status", "unknown")),

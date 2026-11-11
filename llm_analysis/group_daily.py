@@ -74,10 +74,12 @@ def build_group_daily_batch(
     if unknown:
         raise ValueError(f"unknown analysis groups: {sorted(unknown)}")
 
+    # Community rows (Reddit subreddits, DC Inside galleries) share the "R" bucket.
     subreddit_group = {
-        str(subreddit).casefold(): group
+        str(community).casefold(): group
         for group in selected_groups
-        for subreddit in definitions[group]["subreddits"]
+        for key in ("subreddits", "dcinside_galleries")
+        for community in definitions[group].get(key) or []
     }
     grouped: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
     dataset = ds.dataset(input_path, format="parquet", partitioning="hive")
@@ -90,7 +92,7 @@ def build_group_daily_batch(
             if row.get("quality_status") not in {None, "accept"}:
                 continue
             source = str(row.get("source_name") or "")
-            if source == "reddit":
+            if source in {"reddit", "dcinside"}:
                 group = subreddit_group.get(str(row.get("community") or "").casefold())
                 text = str(row.get("text_clean") or row.get("text") or "").strip()
                 marker = "R"

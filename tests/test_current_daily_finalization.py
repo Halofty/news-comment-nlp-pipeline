@@ -27,7 +27,7 @@ def _event(source: str, source_id: str, event_time: str) -> dict:
         "title": "Economy headline" if source == "web_news" else None,
         "text": "Economy headline" if source == "web_news" else "A community comment",
         "url": "https://example.com/news" if source == "web_news" else None,
-        "community": None if source == "web_news" else "Economics",
+        "community": None if source == "web_news" else "economy",
         "engagement": None if source == "web_news" else 3,
         "schema_version": 1,
         "metadata": {},
@@ -38,7 +38,7 @@ def _write_window(root: Path, source: str, events: list[dict], *, status: str = 
     relative = (
         Path("data/raw/current/google-news")
         if source == "google_news"
-        else Path("data/raw/current/community/provider=reddit")
+        else Path("data/raw/current/community/provider=dcinside")
     )
     directory = root / relative / "collected_date=2026-09-23/window_start=2026-09-23T000000+0900"
     directory.mkdir(parents=True)
@@ -67,7 +67,7 @@ def _advance_cursors(root: Path) -> None:
     store = FileCollectionCursorStore(root / "data/raw/current/_state")
     boundary = datetime(2026, 9, 23, 15, 5, tzinfo=timezone.utc)
     store.advance(source="google_news", window_end=boundary)
-    store.advance(source="reddit", window_end=boundary)
+    store.advance(source="dcinside", window_end=boundary)
 
 
 def test_scheduled_date_uses_interval_end_in_kst() -> None:
@@ -115,8 +115,8 @@ def test_finalization_filters_kst_day_and_is_idempotent(tmp_path, monkeypatch) -
     )
     _write_window(
         tmp_path,
-        "reddit",
-        [_event("reddit", "comment-1", "2026-09-23T14:30:00Z")],
+        "dcinside",
+        [_event("dcinside", "comment-1", "2026-09-23T14:30:00Z")],
     )
     _advance_cursors(tmp_path)
 
@@ -125,7 +125,7 @@ def test_finalization_filters_kst_day_and_is_idempotent(tmp_path, monkeypatch) -
 
     assert first["input_rows"] == 2
     assert first["stored_rows"] == 2
-    assert first["source_rows"] == {"google_news": 1, "reddit": 1}
+    assert first["source_rows"] == {"google_news": 1, "dcinside": 1}
     assert second["events_sha256"] == first["events_sha256"]
 
 
@@ -134,20 +134,20 @@ def test_finalization_fails_closed_for_partial_source(tmp_path, monkeypatch) -> 
     _write_window(tmp_path, "google_news", [_event("web_news", "n", "2026-09-23T12:00:00Z")])
     _write_window(
         tmp_path,
-        "reddit",
-        [_event("reddit", "r", "2026-09-23T12:00:00Z")],
+        "dcinside",
+        [_event("dcinside", "r", "2026-09-23T12:00:00Z")],
         status="partial",
     )
     _advance_cursors(tmp_path)
 
-    with pytest.raises(RuntimeError, match="incomplete reddit"):
+    with pytest.raises(RuntimeError, match="incomplete dcinside"):
         finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
 
 
 def test_finalization_fails_closed_for_collection_gap(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
     _write_window(tmp_path, "google_news", [_event("web_news", "n", "2026-09-23T12:00:00Z")])
-    _write_window(tmp_path, "reddit", [_event("reddit", "r", "2026-09-23T12:00:00Z")])
+    _write_window(tmp_path, "dcinside", [_event("dcinside", "r", "2026-09-23T12:00:00Z")])
     manifest_path = next(
         (tmp_path / "data/raw/current/google-news").glob("**/manifest.json")
     )
@@ -170,7 +170,7 @@ def test_fixture_catch_up_fills_day_and_finalizes_without_api_keys(
         missing_collection_windows(
             project_root=tmp_path,
             analysis_date=selected,
-            source="reddit",
+            source="dcinside",
             interval_minutes=720,
         )
     ) == 2
@@ -186,6 +186,40 @@ def test_fixture_catch_up_fills_day_and_finalizes_without_api_keys(
         analysis_date=selected,
     )
 
-    assert catch_up["collected_windows"] == {"google_news": 2, "reddit": 2}
-    assert finalized["source_rows"] == {"google_news": 2, "reddit": 8}
-    assert finalized["stored_rows"] == 10
+    assert catch_up["collected_windows"] == {"google_news": 1, "dcinside": 1}
+    assert finalized["source_rows"] == {"google_news": 1, "dcinside": 2}
+    assert finalized["stored_rows"] == 3
+
+
+def test_provisional_today_is_built_then_replaced_by_finalization(
+    tmp_path, monkeypatch
+) -> None:
+    from orchestration.current_daily import build_provisional_current_day
+    from serving.snapshot import load_latest_provisional
+
+    monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
+    _write_window(
+        tmp_path,
+        "google_news",
+        [
+            _event("web_news", "morning", "2026-09-23T01:00:00Z"),
+            _event("web_news", "after-now", "2026-09-23T14:00:00Z"),
+        ],
+    )
+    _write_window(tmp_path, "dcinside", [_event("dcinside", "p", "2026-09-23T02:00:00Z")])
+
+    provisional = build_provisional_current_day(
+        project_root=tmp_path,
+        analysis_date=date(2026, 9, 23),
+        now=datetime(2026, 9, 23, 12, 0, tzinfo=timezone.utc),
+    )
+    assert provisional["status"] == "provisional"
+    # Events after "now" are excluded even if a window already contains them.
+    assert provisional["source_rows"] == {"google_news": 1, "dcinside": 1}
+    assert load_latest_provisional(data_root=tmp_path / "data/provisional/current")[
+        "analysis_date"
+    ] == "2026-09-23"
+
+    _advance_cursors(tmp_path)
+    finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
+    assert load_latest_provisional(data_root=tmp_path / "data/provisional/current") is None

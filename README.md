@@ -7,13 +7,12 @@
 > 2026년 종료 날짜의 Google News와 직접 수집 커뮤니티 데이터를 처리하는 v2로
 > 전환 중입니다. 아래 검증 수치는 아직 [2012 historical 기준선](docs/historical/README.md)이며,
 > 전환 범위와 완료 조건은 [2026 전환 계획](docs/planning/current-data-2026-migration.md)을 따릅니다.
-> current MVP는 Google News `economy`와 경제·사회 Reddit 4개만 대상으로 하며,
-> 안정화 후 기존 계획의 21개 subreddit 범위로 단계적으로 확장합니다.
-> raw 반복 수집, D-1 completeness/finalization과 기존 Kafka → Spark → MinIO → LLM
-> dry-run 경로 연결까지 구현 및 실제 live 검증(2026-09-27 Google News shadow 수집,
-> [상세 기록](docs/current/raw-ingestion-design.md#2026-09-27-실제-검증-기록))을 마쳤습니다.
-> 남은 것은 Reddit 실인증과, 그 이후 실제 OpenAI 제출(`submit=true`)을 여는
-> 결정뿐입니다.
+> current MVP는 한국어 Google News `economy`와 DC인사이드 경제·부동산 갤러리를 대상으로
+> 하며, 오늘 데이터는 잠정(provisional), 어제까지는 확정(finalized)으로 분리합니다.
+> 영어 Google News + Reddit API로 만들었던 이전 current 버전은
+> `archive/current-2026-reddit` 브랜치에 보관했습니다. 한국어 LLM 프롬프트가 준비될
+> 때까지 실제 OpenAI 제출(`submit=true`)은 막혀 있습니다.
+> 상세는 [current 문서](docs/current/README.md)를 따릅니다.
 
 ## 무엇을 해결하는가
 

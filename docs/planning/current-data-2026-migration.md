@@ -2,10 +2,13 @@
 
 ## 1. 목표
 
-2012년 archive를 재생하던 검증된 파이프라인을 유지하면서, 입력을 2026년 Google News
-검색 결과와 직접 수집한 커뮤니티 데이터로 교체한다. 첫 운영 범위는 이미 종료된 날짜의
-일별 확정 데이터다. 당일 수집 중인 데이터는 후속 단계에서 `provisional` 경로로
-추가하며 확정 결과와 섞지 않는다.
+2012년 archive를 재생하던 검증된 파이프라인을 유지하면서, 입력을 2026년 한국어 Google
+News 검색 결과와 DC인사이드 갤러리 게시글로 교체한다. 운영 범위는 이미 종료된 날짜의
+일별 확정 데이터이고, 당일 수집 중인 데이터는 `provisional` 경로로 따로 보여주며 확정
+결과와 섞지 않는다.
+
+2026-11-11 커뮤니티 source를 Reddit API에서 DC인사이드 스크래핑으로, 뉴스를 영어에서
+한국어로 바꿨다. 이전 버전은 `archive/current-2026-reddit` 브랜치에 보관했다.
 
 이 작업은 새 파이프라인을 만드는 것이 아니라 동일한 `TextEvent v1` 계약 앞에 current
 source adapter를 추가하는 v2 전환이다.
@@ -15,6 +18,7 @@ source adapter를 추가하는 v2 전환이다.
 | 구분 | 위치·버전 | 원칙 |
 |---|---|---|
 | 2012 기준선 | `archive/historical-2012` 브랜치와 `docs/historical/` | 결과·수치·발표 자료를 변경하지 않고 보존 |
+| 2026 Reddit 버전 | `archive/current-2026-reddit` 브랜치 | 영어 Google News + Reddit API 시점 보관 |
 | 2026 개발 | `feature/current-data-2026` 브랜치와 `docs/current/` | current collector와 일별 확정 정책의 기준 |
 | 공통 구현 | `core/`, `producers/`, `spark_jobs/`, `storage/`, `llm_analysis/` | source 연도와 무관한 코드만 유지 |
 | source adapter | `collectors/`와 `orchestration/` | archive와 current 입력을 명시적으로 구분 |
@@ -29,7 +33,7 @@ source adapter를 추가하는 v2 전환이다.
 ```text
 종료된 분석 날짜 선택
   ├─ Google News RSS 검색 결과 수집
-  └─ 선택한 커뮤니티의 공식 API/허용된 피드 직접 수집
+  └─ DC인사이드 갤러리 목록·본문 (robots.txt 허용 범위)
         ↓
 TextEvent v1 + raw snapshot
         ↓
@@ -53,21 +57,23 @@ Google News와 커뮤니티 raw 데이터는 당일 30분마다 함께 수집한
 | 0 | historical/current 문서와 Git 경계 정리 | 브랜치·문서 인덱스·2012 실행 기록 경로가 분리됨 | 완료 |
 | 1 | current 데이터 정책 확정 | KST, 30분 수집, 00:10 D-1 확정, economy 뉴스와 Reddit 4개 MVP 결정; Reddit 보존·삭제 조건은 API 검증 직전 확인 | 완료 |
 | 2 | collector 공통 interface 정의 | window·manifest·source cursor와 원자적 파일 저장 단위 테스트 | 완료 |
-| 3 | Google News current collector 보강 | economy snapshot·URL dedup·정확한 게시 시각 fixture; 실제 shadow 수집 필요 | 완료(2026-09-27 실 RSS shadow 수집 검증, [상세](../current/raw-ingestion-design.md#2026-09-27-실제-검증-기록)) |
-| 4 | Reddit current collector 구현 | 4개·OAuth·pagination·부분 수집·작성자 제거 fixture; 실제 인증 실행 필요 | 진행 중(fixture까지 완료, 실 인증은 보류) |
+| 3 | Google News current collector 보강 | 한국어 검색, KST 하루 전체를 덮는 Pacific 날짜 보정, 최근 window `when:Nh` | 완료(2026-11-11 실제 수집 확인) |
+| 4 | 커뮤니티 collector | DC인사이드 2개 갤러리, robots.txt 강제, 작성자 제거, 부분 수집 표시 | 완료(2026-11-11 실제 30분 window 수집 확인; Reddit 버전은 보관 브랜치로 이동) |
 | 5 | current 일별 DAG 연결 | raw ingestion과 completeness gate·일별 확정 구현; 기존 Kafka 이후 경로 연결 필요 | 완료(실 Kafka→Spark→MinIO→LLM dry-run 전체 체인 live 검증) |
 | 6 | D-1 자동 실행 | 00:10 KST schedule·수동 날짜 범위·멱등 확정 구현; 실제 Airflow/Slack 검증 필요 | 부분 완료(00:10 cron 자동 발화·수동 backfill 모두 live 검증; `current_raw_ingestion`의 30분 cron도 live 검증하며 Airflow 3 zero-width data_interval·pendulum tzinfo 버그 2건을 발견·수정, [상세](../current/raw-ingestion-design.md#current_raw_ingestion-dag의-두-가지-실제-버그와-수정); Slack 실패 경로는 historical과 동일 함수 재사용만 확인, 이 DAG에서 직접 재현은 안 함) |
 | 7 | dashboard current view | 최근 7·30일, source 건수·수집 지연·확정 상태 표시 | 완료(브라우저로 실제 실행 결과 렌더링 확인) |
-| 8 | 당일 provisional 확장 | 확정 결과와 분리된 저장·표시·재확정 정책 검증 | 후속 |
+| 8 | 당일 provisional | 확정 결과와 분리된 저장·표시, 확정 시 교체 | 진행 중(코드·테스트·대시보드 완료, Airflow 실행 검증 필요) |
+| 9 | 한국어 LLM 프롬프트 | group_daily 프롬프트·가중치 이름을 한국어 커뮤니티 기준으로 교체 후 `submit=true` 허용 | 후속 |
 
 한 번에 하나의 단계만 진행 중으로 표시한다. 코드, 자동 테스트, 실제 소규모 실행 결과와
 문서가 모두 있어야 완료로 바꾼다.
 
-Reddit API 자격증명 발급과 실호출은 구현 선행조건이 아니다. fixture와 로컬 raw로
-나머지 경로를 먼저 완성하고, 실제 하루 shadow 수집 직전에 앱 등록·약관 확인·소량
-read-only 검증을 수행한다. 2026-09-27 검증에서 Reddit을 제외한 나머지 경로(수집→
-확정→Kafka→Spark→MinIO→LLM dry-run→dashboard)는 전부 실제로 동작을 확인했다 —
-남은 것은 Reddit 실 인증 자체와, 그 인증이 끝난 뒤 `submit=true`를 여는 결정뿐이다.
+2026-11-11 점검에서 확인한 사실: 2026-09-29 이후 자동 실행은 DAG param 기본값 때문에
+모두 `fixture` 모드로 돌았고(확정 데이터가 매일 뉴스 96·Reddit 384건으로 동일), 실제 뉴스가
+들어간 날은 2026-09-27 하루뿐이었다. 그날도 Google News 날짜 검색이 Pacific 날짜로
+해석되어 KST 16시 이후 기사만 남았다. 두 문제 모두 고쳤다 — 자동 실행 모드는
+`CURRENT_SOURCE_MODE`(기본 `live`)를 따르고, 날짜 검색은 KST 하루와 겹치는 Pacific 날짜를
+모두 조회한다. 따라서 "live 검증"은 이 수정 이후 실제 자동 실행으로 다시 해야 한다.
 
 ## 5. 먼저 결정할 데이터 정책
 
@@ -86,15 +92,14 @@ read-only 검증을 수행한다. 2026-09-27 검증에서 Reddit을 제외한 �
 - URL, 제목, publisher, 게시 시각, 최초·최종 관측 시각을 기록한다.
 - 요청별 반환 건수와 100건 상한 도달 여부를 품질 지표로 남긴다.
 
-### Reddit
+### DC인사이드
 
-- MVP는 `Economics`, `business`, `TrueReddit`, `changemyview` 네 곳만 사용한다.
-- 안정화 후 `r/news`, 나머지 세 대주제, `AskReddit` 순서로 최대 21개까지 확장한다.
-- archive가 아니라 Reddit의 허용된 공식 API와 인증을 사용한다.
-- 작성자 식별자는 분석 입력과 장기 저장에서 제외한다.
-- `[deleted]`·`[removed]`, 수정, 삭제 요청과 재수집 정책을 정의한다.
-- 원문을 외부 LLM에 보내기 전에 PII·과대 입력·도배 검사를 적용한다.
-- API rate limit과 pagination cursor를 checkpoint로 기록한다.
+- MVP는 `economy`(경제), `immovables`(부동산) 갤러리만 사용한다.
+- 매 window마다 robots.txt를 읽어 longest-match로 판정하고, 막힌 갤러리·게시글은 수집하지 않는다.
+- 식별 가능한 User-Agent와 요청 간 1초 간격을 지킨다.
+- 닉네임·사용자 id·IP는 읽지도 저장하지도 않는다.
+- 게시글 삭제·수정은 수집 시점 상태만 반영한다. 재수집 정책은 revision 단계에서 정한다.
+- 원문을 외부 LLM에 보내기 전에 PII·과대 입력·도배 검사를 적용하고 이용약관을 확인한다.
 
 ## 6. 코드 정리 목표
 
@@ -134,7 +139,7 @@ orchestration/
 ## 8. 이번 단계에서 하지 않는 것
 
 - 당일 데이터를 확정 데이터로 표시
-- 무허가 대규모 웹 크롤링
+- robots.txt가 막은 경로 수집이나 대규모 웹 크롤링
 - 기사 전문 저장
 - 기존 2012 raw 데이터 삭제 또는 MinIO 객체 이동
 - Spark 상시 streaming을 current 운영 경로로 전환

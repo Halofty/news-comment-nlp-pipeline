@@ -109,3 +109,14 @@ def load_current_run_summaries(
         if isinstance(value, dict):
             values.append({**value, "summary_path": str(path)})
     return values
+
+
+def load_latest_provisional(
+    *, data_root: Path = Path("data/provisional/current")
+) -> dict[str, Any] | None:
+    """Newest provisional (today, not yet finalized) manifest, if any."""
+    paths = sorted(data_root.glob("date=*/manifest.json"), reverse=True)
+    if not paths:
+        return None
+    value = json.loads(paths[0].read_text(encoding="utf-8"))
+    return value if isinstance(value, dict) else None

@@ -2,9 +2,9 @@
 
 ## 1. 결정 사항
 
-2026 current 파이프라인의 MVP는 Google News `economy` 검색과 경제·사회 Reddit
-4개(`Economics`, `business`, `TrueReddit`, `changemyview`)를 당일 여러 번 함께
-수집한다.
+2026 current 파이프라인의 MVP는 한국어 Google News `economy` 검색과 DC인사이드
+`economy`·`immovables` 갤러리를 당일 여러 번 함께 수집한다(2026-11-11 Reddit에서 전환,
+이전 설계는 `archive/current-2026-reddit` 브랜치).
 날짜가 바뀐 직후 마지막 catch-up 수집을 수행하고, 전날 `event_time` partition을 확정한
 다음 기존 Kafka → Spark → MinIO → LLM → PostgreSQL 경로를 실행한다.
 
@@ -20,10 +20,12 @@
 | DAG ID | `current_raw_ingestion` |
 | schedule | `5,35 * * * *` |
 | timezone | `Asia/Seoul` |
-| 대상 | Google News economy와 경제·사회 subreddit 4개 |
+| 대상 | 한국어 Google News economy와 DC인사이드 갤러리 |
 | 처리 범위 | source별 마지막 성공 cursor 이후부터 현재 실행 경계 전까지 |
 | 결과 | immutable raw snapshot, TextEvent staging, collection manifest, cursor |
+| 후처리 | 오늘 KST 날짜의 provisional 갱신(`trigger_rule=all_done`) |
 | LLM 실행 | 하지 않음 |
+| source_mode | 자동 실행은 `CURRENT_SOURCE_MODE`(기본 `live`) |
 
 30분마다 실행하되 실패한 interval은 cursor를 전진시키지 않는다. 다음 성공 실행이 같은
 구간부터 다시 수집하므로 중간 실패가 데이터 공백으로 바뀌지 않게 한다.
@@ -75,7 +77,7 @@ raw/current/
 │           ├── events.jsonl
 │           └── manifest.json
 └── community/
-    └── provider=reddit/
+    └── provider=dcinside/
         └── collected_date=2026-09-23/
             └── window_start=2026-09-23T143500+0900/
                 ├── response.jsonl
@@ -115,34 +117,51 @@ raw/current/
 ## 6. Google News 수집 규칙
 
 - MVP에서는 `economy` 대주제만 같은 30분 ingestion Run에서 수집한다.
+- 한국어 검색(`hl=ko`, `gl=KR`)과 keyword `경제`·`증시`·`금리`·`물가`를 쓴다.
+- `after:`/`before:` 날짜는 `hl=ko`에서도 US Pacific 날짜로 해석된다(2026-11-11 확인:
+  `after:2026-11-09`가 KST 11-09 17:00~11-10 17:00을 반환). 따라서 window와 겹치는
+  Pacific 날짜를 모두 조회하고, KST 날짜 필터는 확정 단계에서 적용한다.
+- window 시작이 현재로부터 48시간 이내면 `when:Nh` 최근 검색을 쓴다. 날짜 검색은 하루
+  100건 상한이라 표본이 매우 작지만(2026-09-27 실데이터 고유 20건), `when:1h`는 한 시간에
+  100건을 돌려준다. manifest `query_mode`에 어느 방식인지 기록한다.
 - URL을 기본 식별자로 사용하고 제목·publisher·게시 시각도 함께 보존한다.
 - 요청별 반환 건수와 100건 상한 도달 여부를 manifest에 기록한다.
 - RSS pubDate가 없거나 파싱되지 않는 항목은 원본에 남기고 정규화 실패로 집계한다.
 - RSS 검색은 완전한 뉴스 원장이 아니므로 `complete`는 검색 결과 전체 확보가 아니라
   정의한 수집 window가 오류 없이 실행되었다는 뜻이다.
 
-## 7. Reddit current 수집 규칙
+## 7. DC인사이드 수집 규칙
 
-기존 `config/analysis-groups.yaml`의 경제·사회 그룹 중 `Economics`, `business`,
-`TrueReddit`, `changemyview`를 대상으로 한다. 범용 뉴스 커뮤니티인 `r/news`는
-Google News와의 역할 중복을 줄이기 위해 MVP에서 제외한다. archive 파일이 아니라
-Reddit이 허용한 공식 API 경로와 인증을 사용한다.
+- 목록 `/board/lists/?id={gallery}&page={n}`을 1페이지부터 읽어 window 시작보다 오래된
+  글이 나올 때까지 내려간다(갤러리당 최대 50페이지, 연속된 누락 구간은 한 window로 합쳐 한 번만 내려감). 끝까지 못 내려가면 `partial`이고
+  cursor를 전진시키지 않는다.
+- 목록의 `gall_date` title(KST, offset 없음)을 게시 시각으로 쓰고, window 안의 글만
+  본문 `/board/view/?id={gallery}&no={no}`을 읽는다. 공지(`us-post`가 아닌 행)는 제외한다.
+- 매 window마다 robots.txt를 읽어 `User-agent: *` 그룹을 longest-match로 판정한다.
+  막힌 갤러리를 설정하면 수집을 실패시키고, 막힌 개별 게시글은 건너뛰며
+  `robots_skipped_posts`로 기록한다.
+- 닉네임·사용자 id·IP 열은 파싱하지 않는다. raw에는 갤러리·번호·제목·본문·시각·조회수·
+  추천수·댓글수만 남긴다.
+- event는 `source_name=dcinside`, `source_type=comment`, `community=갤러리 id`,
+  `engagement=추천수`, `language=ko`다.
+- 요청마다 1초 간격, 식별 가능한 User-Agent(`news-comment-nlp-pipeline/0.3`)를 쓴다.
+- 지난 날짜도 목록 페이지를 거슬러 올라가 catch-up할 수 있다. 다만 활동이 많은 갤러리는
+  50페이지 안에 window에 닿지 못하면 `partial`로 남아 확정이 막힌다(fail-closed).
 
-- pagination을 끝까지 수행하거나 rate limit으로 중단된 위치를 cursor로 남긴다.
-- 작성자 식별자는 TextEvent와 LLM 입력에 포함하지 않는다.
-- 삭제·제거 표시, 빈 본문, PII, 과대 입력과 도배성 텍스트를 품질 규칙으로 처리한다.
-- API response 원본의 보존 기간과 삭제 동기화 정책을 provider 약관에 맞춰 정한다.
-- rate limit header, retry 횟수와 최종 상태를 manifest에 기록한다.
+## 7-1. 당일 provisional
 
-API client ID·secret·user agent는 환경변수로만 주입하며 raw response나 manifest에
-기록하지 않는다. API 접근 승인과 데이터 보존·삭제 조건을 확인하기 전에는 실제
-장기 수집을 시작하지 않는다.
+- `current_raw_ingestion`의 각 실행 끝에서 window 종료 시각의 KST 날짜를 다시 빌드한다.
+- complete manifest만 읽고 completeness gate는 적용하지 않는다. 빌드 시각 이후 이벤트는
+  제외한다.
+- `data/provisional/current/date=YYYY-MM-DD/{events.jsonl,manifest.json}`에 덮어쓰며
+  MinIO에는 게시하지 않는다. source별 `collected_until`을 manifest에 남긴다.
+- 같은 날짜가 확정되면 provisional 디렉터리를 삭제한다.
 
 ## 8. 일별 확정 조건
 
 다음 조건을 모두 만족해야 전날 partition을 `finalized`로 기록한다.
 
-- Google News와 커뮤니티의 cursor가 날짜 종료 경계 이상에 도달
+- Google News와 DC인사이드의 cursor가 날짜 종료 경계 이상에 도달
 - 예정된 ingestion window의 성공 또는 catch-up 대체 기록 존재
 - raw snapshot과 manifest가 MinIO에 존재하고 checksum 검증 통과
 - TextEvent staging의 입력·정규화·거부 건수 회계 일치
@@ -162,15 +181,16 @@ source만 조용히 제외한 채 일별 분석을 성공 처리하지 않는다
 
 1. 공통 `CollectionWindow`, `CollectionManifest`, cursor store 계약 — 완료
 2. Google News window collector와 fixture 테스트 — 완료
-3. Reddit API 인증 adapter와 공개 fixture — 완료
-4. Reddit window collector와 pagination·부분 수집 테스트 — 완료
+3. ~~Reddit API 인증 adapter~~ → DC인사이드 갤러리 collector와 fixture — 완료(2026-11-11)
+4. DC인사이드 목록 pagination·robots.txt·부분 수집 테스트 — 완료
 5. MinIO raw publisher와 cursor 원자적 갱신 — 완료, 실제 MinIO에 upload 확인(2026-09-27 shadow run)
 6. `current_raw_ingestion` DAG — 완료, Airflow import 오류 없음
 7. daily finalization의 raw completeness gate — 완료
 8. 기존 end-to-end DAG의 Kafka 이후 경로 연결 — 완료(아래 2026-09-27 실행 기록 참고)
 9. scheduled·manual 날짜 결정 테스트 — 완료
-10. 실제 하루 shadow 수집 후 전날 1일 finalization 검증 — Google News는 완료(아래 기록),
-    Reddit은 실 API 인증 전까지 fixture 유지
+10. 실제 하루 live 수집 후 전날 1일 finalization 검증 — 필요. 2026-11-11에 두 source의
+    실제 30분 window 수집만 확인했고, live 자동 실행 하루는 아직 돌리지 않았다.
+11. 당일 provisional 빌드와 확정 시 교체 — 코드·테스트 완료
 
 현재 `current_daily_pipeline`은 매일 00:10 KST 또는 수동 날짜 범위로 실행되어 두
 source cursor, complete manifest, events 파일과 checksum을 검사한 뒤
@@ -178,10 +198,13 @@ source cursor, complete manifest, events 파일과 checksum을 검사한 뒤
 원자적으로 기록하고, 그 결과를 기존 Kafka bounded batch → Spark → MinIO → LLM 경로로
 그대로 흘려보낸다(`orchestration/current_processing.py`가 historical과 동일한
 `orchestration.spark_batch.prepare_kafka_run_config`를 재사용). `submit=true`는
-Reddit 실 API 검증 전까지 task 안에서 명시적으로 막아두어, LLM은 항상 dry-run만
+한국어 LLM 프롬프트가 준비될 때까지 task 안에서 명시적으로 막아두어, LLM은 항상 dry-run만
 수행하고 실제 OpenAI 비용은 발생하지 않는다.
 
 ### 2026-09-27 실제 검증 기록
+
+> 아래는 Reddit 버전 시점의 기록이다. 이후 점검에서 이 날짜의 실제 뉴스 20건이 모두
+> KST 16시 이후였음을 확인했다(Pacific 날짜 해석 문제, 6절에서 수정).
 
 실제 docker compose 스택(Kafka, Spark, MinIO, Postgres, Airflow)을 띄우고
 `current_daily_pipeline`을 `source_mode=shadow`(Google News 실 RSS + Reddit

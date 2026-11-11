@@ -13,6 +13,7 @@ from orchestration.current_daily import (
     resolve_analysis_dates,
 )
 from orchestration.error_notifications import notify_task_failure
+from orchestration.current_ingestion import validate_source_mode
 from orchestration.current_processing import (
     prepare_current_kafka_spark_config,
     prepare_current_processing_payload,
@@ -36,6 +37,8 @@ KST = ZoneInfo("Asia/Seoul")
 KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 KAFKA_RAW_TOPIC = os.getenv("KAFKA_RAW_TOPIC", "raw-text")
 KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "raw-text-dlq")
+# Scheduled runs cannot pass params, so their mode comes from the environment.
+DEFAULT_SOURCE_MODE = validate_source_mode(os.getenv("CURRENT_SOURCE_MODE", "live"))
 SPARK_KAFKA_PACKAGE = "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.7"
 
 
@@ -56,7 +59,7 @@ with DAG(
         "start_date": Param(None, type=["null", "string"], pattern="^\\d{4}-\\d{2}-\\d{2}$"),
         "end_date": Param(None, type=["null", "string"], pattern="^\\d{4}-\\d{2}-\\d{2}$"),
         "source_mode": Param(
-            "fixture", type="string", enum=["fixture", "shadow", "live"]
+            DEFAULT_SOURCE_MODE, type="string", enum=["fixture", "shadow", "live"]
         ),
         "submit": Param(False, type="boolean"),
     },
@@ -93,7 +96,8 @@ with DAG(
         context = get_current_context()
         if bool(context["params"]["submit"]):
             raise ValueError(
-                "current submit=true is disabled until Reddit live-data validation; "
+                "current submit=true is disabled until the Korean-language LLM prompt "
+                "replaces the Reddit/English group_daily prompt; "
                 "use submit=false to validate the complete local pipeline"
             )
         return prepare_current_processing_payload(

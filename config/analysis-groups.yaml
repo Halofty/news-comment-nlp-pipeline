@@ -17,6 +17,9 @@ groups:
       - news
       - TrueReddit
       - changemyview
+    dcinside_galleries:
+      - economy
+      - immovables
   technology:
     label: technology-and-digital
     news_topic: technology

@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from collectors.current.google_news import collect_google_news_window
-from collectors.current.fixtures import fixture_google_news_window, fixture_reddit_window
+from collectors.current.dcinside import collect_dcinside_window
+from collectors.current.fixtures import fixture_dcinside_window, fixture_google_news_window
 from collectors.current.models import KST, CollectionManifest, CollectionWindow
-from collectors.current.reddit import RedditCredentials, collect_reddit_window
 from storage.collection_cursor import FileCollectionCursorStore
 from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
@@ -235,29 +235,27 @@ def collect_google_news_raw(
     return finalized
 
 
-def collect_reddit_raw(
+def collect_dcinside_raw(
     *,
     project_root: Path,
     requested_window: CollectionWindow,
-    credentials: RedditCredentials | None = None,
     session: Any | None = None,
     source_mode: str = "live",
+    delay_seconds: float = 1.0,
 ) -> dict[str, Any]:
     mode = validate_source_mode(source_mode)
     cursor_store = FileCollectionCursorStore(
         project_root / "data/raw/current/_state"
     )
-    window = _effective_window(requested_window, cursor=cursor_store.load("reddit"))
+    window = _effective_window(requested_window, cursor=cursor_store.load("dcinside"))
     result = (
-        fixture_reddit_window(window)
+        fixture_dcinside_window(window)
         if mode in {"fixture", "shadow"}
-        else collect_reddit_window(
-            window,
-            credentials=credentials or RedditCredentials.from_env(),
-            session=session,
+        else collect_dcinside_window(
+            window, session=session, delay_seconds=delay_seconds
         )
     )
-    directory = _window_directory(project_root, "community/provider=reddit", window)
+    directory = _window_directory(project_root, "community/provider=dcinside", window)
     raw_path = directory / "response.jsonl"
     _atomic_raw_jsonl(raw_path, result.raw_rows)
     events_path = directory / "events.jsonl"
@@ -266,7 +264,7 @@ def collect_reddit_raw(
     manifest_path = directory / "manifest.json"
     _atomic_json(manifest_path, result.manifest.to_dict())
     finalized = _finalize_source(
-        source="reddit",
+        source="dcinside",
         manifest=result.manifest,
         artifact_paths=[raw_path, events_path, manifest_path],
         cursor_store=cursor_store,

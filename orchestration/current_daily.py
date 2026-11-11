@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -12,10 +13,12 @@ from storage.collection_cursor import FileCollectionCursorStore
 from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
 from collectors.current.models import CollectionWindow
-from orchestration.current_ingestion import collect_google_news_raw, collect_reddit_raw
+from orchestration.current_ingestion import collect_dcinside_raw, collect_google_news_raw
 
 KST = ZoneInfo("Asia/Seoul")
-CURRENT_SOURCES = ("google_news", "reddit")
+CURRENT_SOURCES = ("google_news", "dcinside")
+# TextEvent source_name -> current source key
+SOURCE_ROW_KEYS = {"web_news": "google_news", "dcinside": "dcinside"}
 
 
 def resolve_analysis_dates(
@@ -73,8 +76,8 @@ def _sha256(path: Path) -> str:
 def _source_root(project_root: Path, source: str) -> Path:
     if source == "google_news":
         return project_root / "data/raw/current/google-news"
-    if source == "reddit":
-        return project_root / "data/raw/current/community/provider=reddit"
+    if source == "dcinside":
+        return project_root / "data/raw/current/community/provider=dcinside"
     raise ValueError(f"unsupported current source: {source}")
 
 
@@ -133,12 +136,19 @@ def catch_up_current_day(
 ) -> dict[str, Any]:
     results: dict[str, list[dict[str, Any]]] = {source: [] for source in CURRENT_SOURCES}
     for source in CURRENT_SOURCES:
-        windows = missing_collection_windows(
+        # Contiguous gaps are collected as one window so paging sources (DC Inside)
+        # walk their list once instead of once per 30-minute slice.
+        windows: list[CollectionWindow] = []
+        for window in missing_collection_windows(
             project_root=project_root,
             analysis_date=analysis_date,
             source=source,
             interval_minutes=interval_minutes,
-        )
+        ):
+            if windows and windows[-1].end == window.start:
+                windows[-1] = CollectionWindow(windows[-1].start, window.end)
+            else:
+                windows.append(window)
         for window in windows:
             if source == "google_news":
                 result = collect_google_news_raw(
@@ -147,7 +157,7 @@ def catch_up_current_day(
                     source_mode=source_mode,
                 )
             else:
-                result = collect_reddit_raw(
+                result = collect_dcinside_raw(
                     project_root=project_root,
                     requested_window=window,
                     source_mode=source_mode,
@@ -227,30 +237,109 @@ def verify_daily_completeness(*, project_root: Path, analysis_date: date) -> dic
 
 
 def _iter_daily_events(
-    *, project_root: Path, gate: Mapping[str, Any], start: datetime, end: datetime
+    *, project_root: Path, events_paths: Iterable[str], start: datetime, end: datetime
 ) -> Iterable[dict[str, Any]]:
+    for events_path in events_paths:
+        path = project_root / str(events_path)
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            event = validate_event(json.loads(line), line_number=line_number)
+            timestamp = parse_event_time(event["event_time"]).astimezone(KST)
+            if start <= timestamp < end:
+                yield event
+
+
+def _dedup_events(
+    *, project_root: Path, events_paths: Iterable[str], start: datetime, end: datetime
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], int]:
+    unique: dict[str, dict[str, Any]] = {}
+    source_rows = {source: 0 for source in CURRENT_SOURCES}
+    input_rows = 0
+    for event in _iter_daily_events(
+        project_root=project_root, events_paths=events_paths, start=start, end=end
+    ):
+        input_rows += 1
+        source_rows[SOURCE_ROW_KEYS[event["source_name"]]] += 1
+        unique.setdefault(str(event["event_id"]), event)
+    return unique, source_rows, input_rows
+
+
+def _provisional_dir(project_root: Path, analysis_date: date) -> Path:
+    return project_root / "data/provisional/current" / f"date={analysis_date.isoformat()}"
+
+
+def build_provisional_current_day(
+    *, project_root: Path, analysis_date: date, now: datetime
+) -> dict[str, Any]:
+    """Best-effort view of a KST day still being collected.
+
+    No completeness gate and no downstream processing: the result is never
+    mixed with finalized partitions and is deleted once the day is finalized.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must include a timezone")
+    start, end = _day_bounds(analysis_date)
+    until = min(now, end)
+    if until <= start:
+        raise ValueError(f"{analysis_date} has not started yet")
+    events_paths: list[str] = []
+    sources: dict[str, Any] = {}
     for source in CURRENT_SOURCES:
-        for window in gate["sources"][source]["windows"]:
-            path = project_root / str(window["events_path"])
-            for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if not line.strip():
-                    continue
-                event = validate_event(json.loads(line), line_number=line_number)
-                timestamp = parse_event_time(event["event_time"]).astimezone(KST)
-                if start <= timestamp < end:
-                    yield event
+        collected_until: datetime | None = None
+        windows = 0
+        for path in _source_manifests(project_root, source):
+            manifest = _read_json(path)
+            events_path = path.with_name("events.jsonl")
+            if (
+                manifest.get("status") != "complete"
+                or not _manifest_overlaps_day(manifest, start, until)
+                or not events_path.is_file()
+            ):
+                continue
+            windows += 1
+            events_paths.append(str(events_path.relative_to(project_root)))
+            window_end = datetime.fromisoformat(str(manifest["window_end"]))
+            collected_until = max(collected_until or window_end, window_end)
+        sources[source] = {
+            "complete_windows": windows,
+            "collected_until": collected_until.isoformat() if collected_until else None,
+        }
+    unique, source_rows, input_rows = _dedup_events(
+        project_root=project_root, events_paths=events_paths, start=start, end=until
+    )
+    output_dir = _provisional_dir(project_root, analysis_date)
+    events_path = output_dir / "events.jsonl"
+    write_jsonl(unique.values(), events_path, publish=False)
+    manifest = {
+        "analysis_date": analysis_date.isoformat(),
+        "status": "provisional",
+        "day_start": start.isoformat(),
+        "built_until": until.isoformat(),
+        "built_at": datetime.now(tz=KST).isoformat(),
+        "sources": sources,
+        "input_rows": input_rows,
+        "stored_rows": len(unique),
+        "source_rows": source_rows,
+        "events_path": str(events_path.relative_to(project_root)),
+    }
+    temporary = output_dir / "manifest.json.tmp"
+    temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(output_dir / "manifest.json")
+    return manifest
 
 
 def finalize_current_day(*, project_root: Path, analysis_date: date) -> dict[str, Any]:
     gate = verify_daily_completeness(project_root=project_root, analysis_date=analysis_date)
     start, end = _day_bounds(analysis_date)
-    unique: dict[str, dict[str, Any]] = {}
-    source_rows = {"google_news": 0, "reddit": 0}
-    input_rows = 0
-    for event in _iter_daily_events(project_root=project_root, gate=gate, start=start, end=end):
-        input_rows += 1
-        source_rows["google_news" if event["source_name"] == "web_news" else "reddit"] += 1
-        unique.setdefault(str(event["event_id"]), event)
+    events_paths = [
+        window["events_path"]
+        for source in CURRENT_SOURCES
+        for window in gate["sources"][source]["windows"]
+    ]
+    unique, source_rows, input_rows = _dedup_events(
+        project_root=project_root, events_paths=events_paths, start=start, end=end
+    )
 
     output_dir = project_root / "data/finalized/current" / f"date={analysis_date.isoformat()}"
     events_path = output_dir / "events.jsonl"
@@ -277,4 +366,6 @@ def finalize_current_day(*, project_root: Path, analysis_date: date) -> dict[str
         result = publish_artifact_if_enabled(path)
         if result is not None:
             publications.append(result.to_dict())
+    # The finalized partition replaces today's provisional view of the same date.
+    shutil.rmtree(_provisional_dir(project_root, analysis_date), ignore_errors=True)
     return {**manifest, "manifest_path": str(manifest_path.relative_to(project_root)), "published": publications}

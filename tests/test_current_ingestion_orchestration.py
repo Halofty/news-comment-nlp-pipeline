@@ -6,7 +6,7 @@ from collectors.current.models import CollectionWindow
 from orchestration.current_ingestion import _effective_window
 from orchestration.current_ingestion import (
     collect_google_news_raw,
-    collect_reddit_raw,
+    collect_dcinside_raw,
     resolve_collection_window,
     validate_source_mode,
 )
@@ -80,15 +80,15 @@ def test_fixture_mode_collects_both_sources_without_credentials(tmp_path, monkey
         requested_window=window,
         source_mode="fixture",
     )
-    reddit = collect_reddit_raw(
+    community = collect_dcinside_raw(
         project_root=tmp_path,
         requested_window=window,
         source_mode="fixture",
     )
 
     assert news["normalized"] == 1
-    assert reddit["normalized"] == 4
-    assert news["source_mode"] == reddit["source_mode"] == "fixture"
+    assert community["normalized"] == 2
+    assert news["source_mode"] == community["source_mode"] == "fixture"
 
 
 def test_shadow_mode_only_requires_live_google_news_session(tmp_path, monkeypatch) -> None:
@@ -98,14 +98,14 @@ def test_shadow_mode_only_requires_live_google_news_session(tmp_path, monkeypatc
         datetime(2026, 9, 23, 0, 30, tzinfo=timezone.utc),
     )
 
-    reddit = collect_reddit_raw(
+    community = collect_dcinside_raw(
         project_root=tmp_path,
         requested_window=window,
         source_mode="shadow",
     )
 
-    assert reddit["normalized"] == 4
-    assert reddit["source_mode"] == "shadow"
+    assert community["normalized"] == 2
+    assert community["source_mode"] == "shadow"
 
 
 def test_source_mode_rejects_unknown_values() -> None:

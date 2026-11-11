@@ -1,79 +1,82 @@
-# Current 2026 뉴스·커뮤니티 동향 파이프라인
+# Current 2026 한국 뉴스·커뮤니티 동향 파이프라인
 
 ## 목표
 
-2026년 Google News와 Reddit 커뮤니티 데이터를 당일 반복 수집하고, 날짜가 바뀐 직후
-전날 데이터를 확정해 경제·사회 분야의 감정·양극화·세부 정서·토픽을 분석한다.
+2026년 한국어 Google News 검색 결과와 DC인사이드 갤러리 게시글을 당일 반복 수집하고,
+날짜가 바뀐 직후 전날 데이터를 확정해 경제·사회 분야의 감정·양극화·세부 정서·토픽을
+분석한다. 당일 데이터는 확정본과 분리된 `provisional`(잠정)로 30분마다 보여준다.
 
-현재 단계는 2012 archive 기반 v1의 처리 구조를 재사용하는 v2 전환 작업이다. collector,
-반복 raw 수집 DAG, D-1 확정 DAG와 기존 Kafka → Spark → MinIO → LLM dry-run 경로 연결까지
-구현·live 검증을 마쳤다(2026-09-27 Google News shadow 수집, [상세](raw-ingestion-design.md#2026-09-27-실제-검증-기록)).
-남은 것은 Reddit 실 API 인증과 그 이후 `submit=true` 결정뿐이다. 아래 상태는 공통
-README의 2012 실행 결과와 구분한다.
+현재 단계는 2012 archive 기반 v1의 처리 구조를 재사용하는 v2 전환 작업이다.
+
+## 버전 기록
+
+| 버전 | Git 위치 | 내용 |
+|---|---|---|
+| 2012 historical | `archive/historical-2012` 브랜치 | Pushshift Reddit + 영어 뉴스 archive 재생 |
+| 2026 current (Reddit) | `archive/current-2026-reddit` 브랜치 | 영어 Google News + Reddit API 4개 subreddit. Reddit 실인증 전 단계에서 보관 |
+| 2026 current (한국) | `feature/current-data-2026` 브랜치 | 한국어 Google News + DC인사이드 갤러리 (현재) |
+
+Reddit 버전은 2026-11-11에 보관했다. 보관 시점에 확인된 한계(자동 실행이 fixture로 동작,
+Google News 날짜 검색의 시간대 불일치)는 현재 버전에서 고쳤다.
 
 ## MVP 수집 범위
 
-초기 버전은 이미 LLM 분석 경험이 있는 경제·사회 범위에 집중한다.
-
-### Google News
+### Google News (한국어)
 
 - 검색 대주제: `economy`
-- 현재 keyword 묶음: `economy`, `economic`, `market`, `business`
-- 분석 텍스트: 영어 기사 제목
-- 결과 해석: 전체 뉴스 원장이 아니라 Google News RSS 검색 결과 표본
+- keyword 묶음: `경제`, `증시`, `금리`, `물가`
+- 요청: `hl=ko`, `gl=KR`, `ceid=KR:ko`
+- 분석 텍스트: 기사 제목
+- 결과 해석: 전체 뉴스 원장이 아니라 Google News RSS 검색 결과 표본(요청당 최대 100건)
 
-### Reddit
+### DC인사이드
 
-| subreddit | MVP 포함 이유 |
-|---|---|
-| `Economics` | 경제 현상·정책 중심 논의 |
-| `business` | 기업·산업·시장 중심 논의 |
-| `TrueReddit` | 장문 기사와 사회 현안 토론 |
-| `changemyview` | 사회 쟁점에 대한 논증형 의견 |
+| 갤러리 id | 이름 | MVP 포함 이유 |
+|---|---|---|
+| `economy` | 경제 갤러리 | 경제 현상·정책 논의 (하루 수십 건 수준) |
+| `immovables` | 부동산 갤러리 | 주거·자산 관련 사회 정서 (30분에 수십 건) |
 
-2012년 경제·사회 검증에는 위 네 곳과 `r/news`까지 총 5개가 사용됐다. current MVP에서는
-Google News와 역할이 겹치고 주제 범위가 넓은 `r/news`를 제외한다. 따라서 “검증 결과를
-그대로 재현”하는 것이 아니라 검증된 경제·사회 범위를 더 작은 운영 표본으로 시작하는
-것이다.
-
-작성자 식별자는 저장·분석하지 않는다. 실제 장기 수집은 Reddit의 공식 API 접근과
-보존·삭제 조건을 확인한 뒤 시작한다.
+- 갤러리 목록은 `DCINSIDE_GALLERIES` 환경변수로 바꾼다. robots.txt가 막은
+  갤러리(예: `stock_new`, `stock_new2`)는 설정해도 수집을 거부한다.
+- 게시글 제목+본문만 수집한다. 댓글은 수집하지 않는다.
+- 닉네임·사용자 id·IP 일부는 읽지도 저장하지도 않는다.
+- 갤러리 게시글은 주제와 무관하거나 거친 표현이 많다. 분석 시 품질 필터와 LLM
+  프롬프트에서 이를 전제로 다뤄야 한다.
 
 ## 실행 주기
 
 ```text
-매시 05분·35분
-  Google News economy + Reddit 4개 subreddit raw 수집
+매시 05분·35분 (current_raw_ingestion)
+  Google News 한국어 economy + DC인사이드 갤러리 raw 수집
         ↓
-다음 날 00:10 KST
-  00:00 경계까지 catch-up → 전날 partition 확정
+  오늘 KST 날짜 provisional 갱신 (data/provisional/current/date=오늘/)
         ↓
-  Kafka → Spark → MinIO → OpenAI Batch
+다음 날 00:10 KST (current_daily_pipeline)
+  00:00 경계까지 catch-up → 전날 partition 확정 → 해당 날짜 provisional 삭제
         ↓
-  PostgreSQL → Streamlit → Slack
+  Kafka → Spark → MinIO → LLM dry-run → 요약 → Streamlit
 ```
 
-- 자동 실행은 Airflow interval을 기준으로 전날 하루를 처리한다.
-- 수동 실행은 `start_date`~`end_date`를 받아 기존처럼 날짜별 mapped task로 처리한다.
+- 자동 실행의 `source_mode`는 `CURRENT_SOURCE_MODE` 환경변수(기본 `live`)를 따른다.
+  수동 실행은 Airflow param으로 `fixture`·`shadow`·`live`를 고를 수 있다.
+  - `fixture`: 두 source 모두 고정 fixture
+  - `shadow`: Google News만 실제 수집, 커뮤니티는 fixture
+  - `live`: 두 source 모두 실제 수집
+- 수동 확정 실행은 `start_date`~`end_date`를 받아 날짜별 mapped task로 처리한다.
+  DC인사이드는 목록 페이지를 거슬러 올라갈 수 있어 지난 날짜 catch-up이 가능하다
+  (갤러리당 최대 50페이지, 연속된 누락 구간은 한 window로 합쳐 한 번만 내려감).
 - raw 수집이 불완전하면 downstream을 열지 않고 실패 알림을 보낸다.
-- 당일 데이터 분석은 추후 `provisional` 상태로 분리한다.
 
-상세 window, cursor, manifest와 일별 확정 조건은
-[Raw ingestion 설계](raw-ingestion-design.md)를 따른다.
+## 오늘·어제 데이터 구분
 
-## 재사용하는 기존 구조
+| 구분 | 경로 | 갱신 | 완료 검사 | 분석 |
+|---|---|---|---|---|
+| 오늘 (잠정) | `data/provisional/current/date=YYYY-MM-DD/` | 30분마다 덮어씀 | 없음 | 건수·수집 시각만 표시 |
+| 어제 이전 (확정) | `data/finalized/current/date=YYYY-MM-DD/` | 00:10 1회, 수동 재실행 | fail-closed | Kafka 이후 전체 경로 |
 
-- `TextEvent v1`
-- Kafka bounded batch와 DLQ
-- Spark 계약 검사·품질 판정·중복 제거
-- MinIO raw/processed/LLM/report 저장
-- OpenAI Batch와 Langfuse
-- PostgreSQL 멱등 upsert
-- Streamlit 조회
-- Slack 완료·최종 실패 알림
-
-archive 전용 Reddit collector는 historical 경로로 유지하고, current Reddit API
-collector를 별도 adapter로 추가한다.
+provisional은 complete window만 읽고, 빌드 시각 이후 이벤트는 제외한다. 확정되는 순간
+같은 날짜의 provisional 디렉터리를 지우므로 두 데이터가 동시에 남지 않는다. 대시보드
+"Current 2026" 화면은 맨 위에 "오늘 (잠정)" 수치를 경고 문구와 함께 보여준다.
 
 ## 구현 단계
 
@@ -81,77 +84,51 @@ collector를 별도 adapter로 추가한다.
 |---:|---|:---:|
 | 0 | historical/current 브랜치·문서 경계 | 완료 |
 | 1 | KST·30분 수집·00:10 D-1 확정 정책 | 완료 |
-| 2 | collection window·manifest·cursor 계약 | 코드·단위 검증 완료 |
-| 3 | Google News economy window collector | 완료(실제 RSS shadow 수집 live 검증) |
-| 4 | Reddit 4개 subreddit API collector | 코드 완료, API 인증 실행 대기 |
-| 5 | MinIO raw 저장과 completeness gate | 완료(실제 MinIO upload 확인) |
-| 6 | `current_raw_ingestion` DAG | 완료(schedule 자동 발화·live 검증) |
-| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | 완료(기존 Kafka→Spark→MinIO→LLM dry-run 경로 연결까지 live 검증) |
-| 8 | 실제 하루 shadow 수집과 end-to-end 검증 | Google News 완료, Reddit은 인증 대기로 fixture 유지 |
-
-전체 완료 조건은 [2026 전환 계획](../planning/current-data-2026-migration.md)에 있다.
+| 2 | collection window·manifest·cursor 계약 | 완료 |
+| 3 | Google News 한국어 collector (Pacific 날짜 보정, 최근 window는 `when:Nh`) | 완료(2026-11-11 실제 수집 확인) |
+| 4 | DC인사이드 갤러리 collector (robots.txt 강제, 작성자 제외) | 완료(2026-11-11 실제 30분 window 수집 확인) |
+| 5 | MinIO raw 저장과 completeness gate | 완료 |
+| 6 | `current_raw_ingestion` DAG + provisional 갱신 | 코드 완료, Airflow 실행 검증 필요 |
+| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | 코드 완료, live 모드로 하루 이상 자동 실행 검증 필요 |
+| 8 | 한국어 LLM 프롬프트 | 진행 전. 현재 group_daily 프롬프트는 Reddit/영어 기준이라 `submit=true`는 막혀 있다 |
 
 ### 현재 구현 파일
 
 ```text
 collectors/current/models.py         window·manifest 계약
-collectors/current/google_news.py    Google News economy snapshot
-collectors/current/reddit.py         Reddit OAuth·4개 subreddit pagination
+collectors/current/google_news.py    한국어 Google News economy snapshot
+collectors/current/dcinside.py       DC인사이드 갤러리 목록·본문 수집, robots.txt longest-match
 collectors/current/fixtures.py       fixture/shadow 모드용 결정적 fixture
 storage/collection_cursor.py         원자적 source cursor
 storage/current_retention.py         raw window 보존기간 정리·event tombstone(아직 DAG 미연결)
 orchestration/current_ingestion.py   raw·event·manifest·MinIO 게시
-orchestration/current_daily.py       completeness gate·KST 일별 확정
+orchestration/current_daily.py       completeness gate·KST 일별 확정·provisional
 orchestration/current_processing.py  확정 partition → Kafka bounded batch config 변환
-dags/current_raw_ingestion.py        매시 05분·35분 Airflow DAG
-dags/current_daily_pipeline.py       매일 00:10 D-1·수동 범위 확정 + Kafka 이후 경로 DAG
+dags/current_raw_ingestion.py        매시 05분·35분 수집 + provisional 갱신
+dags/current_daily_pipeline.py       매일 00:10 D-1·수동 범위 확정 + Kafka 이후 경로
+sql/migrations/007_dcinside_source.sql  source_name 제약에 dcinside 추가
 ```
 
-Reddit 실제 실행에는 로컬 `.env`에 다음 값이 필요하다.
+`.env` 설정:
 
 ```dotenv
-REDDIT_CLIENT_ID=
-REDDIT_CLIENT_SECRET=
-REDDIT_USER_AGENT=news-comment-nlp-pipeline/0.2 by-your-reddit-account
+CURRENT_SOURCE_MODE=live
+DCINSIDE_GALLERIES=economy,immovables
 ```
 
-실제 키는 Git에 저장하지 않는다. Reddit 앱 등록과 실호출은 이후 단계에서 수행한다.
-현재 current 전용 테스트 29건이 통과했다. 전체 회귀 테스트는 `198 passed, 1 skipped`이며,
-Spark 관련 3건은 이 실행 환경이 Python 3.11이 아니라서 겪는 PySpark cloudpickle
-비호환 때문에 실패한다([.python-version](../../.python-version) 참고) — Python 3.11
-환경(예: 이 프로젝트의 Airflow 컨테이너)에서는 통과한다.
+DC인사이드에는 API 키가 필요 없다. 수집기는 식별 가능한 User-Agent를 쓰고, 요청마다
+1초 간격을 두며, 매 window마다 robots.txt를 다시 읽어 longest-match로 판정한다
+(`urllib.robotparser`는 first-match라 DC의 `Allow: /`가 모든 차단을 덮어쓰므로 쓰지 않는다).
 
-`current_daily_pipeline`은 source cursor가 대상 날짜의 다음 자정까지 도달했는지,
-겹치는 모든 manifest가 `complete`인지, 각 events 파일이 존재하는지를 fail-closed로
-확인한다. 통과하면 KST 날짜로 이벤트를 다시 필터링하고 event ID 중복을 제거해 다음
-경로에 저장한다.
+## 남은 위험
 
-```text
-data/finalized/current/date=YYYY-MM-DD/
-├── events.jsonl
-└── manifest.json
-```
-
-동일 날짜를 재실행하면 같은 event 순서와 checksum을 유지한다. 이 파일은 같은 DAG 안에서
-기존 Kafka bounded batch → Spark → MinIO → LLM dry-run 경로로 바로 이어지며(`submit=true`는
-Reddit 실 인증 전까지 막혀 있어 실제 OpenAI 비용은 발생하지 않는다), Streamlit 대시보드의
-"Current 2026" 뷰에서 그 실행 결과(`data/airflow-output/current/**/current-run-summary.json`)를
-바로 확인할 수 있다.
-
-## 확장 순서
-
-MVP가 안정적으로 동작한 뒤 collector와 분석 범위를 다음 순서로 확장한다.
-
-1. 경제·사회 그룹에 `r/news`를 추가해 기존 5개 범위 복원
-2. 정치·국제, 기술·디지털, 환경·과학 그룹을 추가해 20개 주제 subreddit으로 확대
-3. `AskReddit`을 일반 비교군으로 추가해 기존 계획의 총 21개 범위 완성
-4. 최근 7일·30일 대주제 비교 화면 추가
-5. 당일 데이터를 `provisional`로 수집·표시하고 다음 날 `finalized`로 교체
-6. 감정 분포·tone share 같은 제한된 판단을 Jev로 분리하고 Luna는 토픽·요약 생성에
-   집중하는 hybrid 경로를 비용·품질 비교 후 선택적으로 도입
-
-확장 단계마다 API 호출량, raw 저장량, LLM 비용과 source 편향을 다시 측정한다. 설정에
-목록이 존재한다는 이유만으로 미검증 source를 운영 수집 대상으로 자동 활성화하지 않는다.
+- **사이트 정책**: DC인사이드 robots.txt는 일반 봇을 허용하지만 AI 학습 크롤러는 차단한다.
+  이 파이프라인은 학습이 아니라 분석 입력용이지만, 외부 LLM에 원문을 보내기 전에 이용약관을
+  확인해야 한다.
+- **Google News 100건 상한**: `when:1h` 검색도 매 window 100건 상한에 닿는다. 표본임을
+  유지하되 `requests_hitting_100_result_cap`을 계속 기록한다.
+- **재확정·보존**: 확정본은 재실행 시 덮어쓰며 revision 필드가 아직 없다. raw 보존(48시간)을
+  DAG에 연결하기 전에 재확정 정책을 먼저 정해야 한다.
 
 ## 관련 문서
 
@@ -159,5 +136,4 @@ MVP가 안정적으로 동작한 뒤 collector와 분석 범위를 다음 순서
 - [Raw ingestion 설계](raw-ingestion-design.md)
 - [TextEvent v1](../architecture/data-contract.md)
 - [Historical 2012 기준선](../historical/README.md)
-- [2012 경제·사회 LLM 결과](../briefings/date7/economy-social-results-01-31.md)
 - [Jev 분류 분리와 Luna 비용 절감 계획](../planning/jev-llm-cost-optimization.md)
