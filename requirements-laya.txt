@@ -1,0 +1,7 @@
+# Separate environment for Laya fine-tuning / inference (Python >= 3.10).
+#   uv venv -p 3.12 .venv-laya
+#   uv pip install --python .venv-laya --index-url https://download.pytorch.org/whl/cpu torch
+#   uv pip install --python .venv-laya -r requirements-laya.txt
+laya==0.4.31
+jsonschema>=4.19,<5.0
+requests>=2.32,<3.0

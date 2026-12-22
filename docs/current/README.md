@@ -104,6 +104,7 @@ provisional은 complete window만 읽고, 빌드 시각 이후 이벤트는 제�
 | 6 | `current_raw_ingestion` DAG + provisional 갱신 | 완료(2026-12-23 기준 Airflow 4,040회 중 1회 실패) |
 | 7 | 자동 D-1·수동 날짜 범위 finalization DAG | live 자동 실행 중. 88회 중 8회 실패, 원인 수정 후 해당 8일 재확정(2026-12-23) |
 | 8 | 한국어 LLM 프롬프트 | 뉴스 제목용 `group-daily-ko-v1-news-headlines` 완료. scheduled live 실행은 자동으로 제출·검증·저장하고, 수동 실행은 `submit=true`일 때만 제출한다. 모델은 `gpt-6-luna`(Batch, 하루 약 $0.004)이고 `OPENAI_MODEL` 환경변수와 무관하게 DAG에 고정돼 있다. 예상 비용이 하루 $0.05를 넘으면 제출하지 않는다. 감정 비율은 모델 추정치다. 결과는 Streamlit `Current 2026` 화면의 '일별 뉴스 분석'에 나온다 |
+| 9 | Laya 글 단위 분류 파인튜닝 | 도구·데이터 축적 완료, 교사 라벨 대기 ([계획](../planning/laya-finetuning.md)) |
 
 ### 현재 구현 파일
 
