@@ -47,6 +47,7 @@ def token_usage_from_openai(value: dict[str, Any]) -> TokenUsage:
         output_tokens=int(output_tokens),
         total_tokens=int(total_tokens),
         cached_input_tokens=int(input_details.get("cached_tokens", 0)),
+        cache_write_input_tokens=int(input_details.get("cache_write_tokens") or 0),
         reasoning_output_tokens=int(output_details.get("reasoning_tokens", 0)),
     )
 

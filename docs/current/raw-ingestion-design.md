@@ -197,9 +197,11 @@ source cursor, complete manifest, events 파일과 checksum을 검사한 뒤
 `data/finalized/current/date=YYYY-MM-DD/`에 고유 `TextEvent v1`과 확정 manifest를
 원자적으로 기록하고, 그 결과를 기존 Kafka bounded batch → Spark → MinIO → LLM 경로로
 그대로 흘려보낸다(`orchestration/current_processing.py`가 historical과 동일한
-`orchestration.spark_batch.prepare_kafka_run_config`를 재사용). `submit=true`는
-한국어 LLM 프롬프트가 준비될 때까지 task 안에서 명시적으로 막아두어, LLM은 항상 dry-run만
-수행하고 실제 OpenAI 비용은 발생하지 않는다.
+`orchestration.spark_batch.prepare_kafka_run_config`를 재사용). 확정 요약을
+기록한 뒤 `submit_validate_store_llm`이 OpenAI Batch 제출·검증·PostgreSQL 저장을 수행한다.
+scheduled live 실행은 자동 제출하고 수동 실행은 `submit=true`일 때만 제출한다. 재시도는
+`batch-state.json`의 Batch를 이어받아 중복 제출하지 않는다. 결과 검증에 실패한 날은 같은
+Batch를 다시 읽을 뿐이므로, 새로 분석하려면 그 날짜를 `submit=true`로 새로 실행한다.
 
 ### 2026-09-27 실제 검증 기록
 

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from airflow.sdk import DAG, Param, get_current_context, task
+from airflow.sdk.exceptions import AirflowSkipException
 
 from orchestration.current_daily import (
     catch_up_current_day,
@@ -25,6 +27,7 @@ from orchestration.kafka_batch import (
     publish_jsonl_batch,
     write_kafka_ledger,
 )
+from orchestration.llm_batch import submit_wait_and_store
 from orchestration.object_storage import sync_spark_output
 from orchestration.spark_batch import (
     run_kafka_spark_batch,
@@ -39,6 +42,12 @@ KAFKA_RAW_TOPIC = os.getenv("KAFKA_RAW_TOPIC", "raw-text")
 KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "raw-text-dlq")
 # Scheduled runs cannot pass params, so their mode comes from the environment.
 DEFAULT_SOURCE_MODE = validate_source_mode(os.getenv("CURRENT_SOURCE_MODE", "live"))
+# Fixed here, not read from OPENAI_MODEL: that variable still names the 2012 model.
+LLM_MODEL = "gpt-6-luna"
+# A normal day costs about $0.004; anything near this means the input is wrong.
+LLM_DAILY_BUDGET_USD = Decimal("0.05")
+# Two attempts fit before the next 00:10 run (max_active_runs=1).
+LLM_TIMEOUT_SECONDS = 11 * 60 * 60
 SPARK_KAFKA_PACKAGE = "org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.7"
 
 
@@ -61,10 +70,21 @@ with DAG(
         "source_mode": Param(
             DEFAULT_SOURCE_MODE, type="string", enum=["fixture", "shadow", "live"]
         ),
-        "submit": Param(False, type="boolean"),
+        "submit": Param(
+            False,
+            type="boolean",
+            description="Manual runs only. Scheduled live runs always submit to OpenAI.",
+        ),
     },
     tags=["current", "daily", "finalization"],
 ) as dag:
+
+    def should_submit() -> bool:
+        context = get_current_context()
+        scheduled = "scheduled" in str(context["dag_run"].run_type).casefold()
+        return context["params"]["source_mode"] == "live" and (
+            scheduled or bool(context["params"]["submit"])
+        )
 
     @task(task_id="resolve_analysis_dates")
     def resolve_dates() -> list[str]:
@@ -94,12 +114,8 @@ with DAG(
     @task(task_id="prepare_current_processing")
     def prepare_processing(finalization: dict) -> dict:
         context = get_current_context()
-        if bool(context["params"]["submit"]):
-            raise ValueError(
-                "current submit=true is disabled until the Korean-language LLM prompt "
-                "replaces the Reddit/English group_daily prompt; "
-                "use submit=false to validate the complete local pipeline"
-            )
+        if bool(context["params"]["submit"]) and not should_submit():
+            raise ValueError("submit=true requires source_mode=live")
         return prepare_current_processing_payload(
             project_root=PROJECT_ROOT,
             finalization=finalization,
@@ -181,8 +197,8 @@ with DAG(
         )
         return {**payload, "minio": result}
 
-    @task(task_id="build_current_llm_dry_run")
-    def build_llm_dry_run(payload: dict) -> dict:
+    @task(task_id="build_current_llm_request")
+    def build_llm_request(payload: dict) -> dict:
         output_root = PROJECT_ROOT / payload["run_directory"] / "llm"
         report = build_group_daily_batch(
             input_path=PROJECT_ROOT / payload["spark_config"]["output_path"] / "events",
@@ -192,14 +208,38 @@ with DAG(
             request_path=output_root / "requests.jsonl",
             manifest_path=output_root / "manifest.jsonl",
             report_path=output_root / "preflight.json",
-            model=os.getenv("OPENAI_MODEL", "gpt-5.6-luna"),
-            max_output_tokens=900,
+            model=LLM_MODEL,
+            # Korean text and low-effort reasoning both count toward the output limit.
+            max_output_tokens=2000,
+            budget_usd=LLM_DAILY_BUDGET_USD,
+            korean_news_only=True,
         )
-        return {**payload, "llm": {**report, "submission_status": "dry_run"}}
+        status = "pending" if should_submit() else "dry_run"
+        return {**payload, "llm": {**report, "submission_status": status}}
 
     @task(task_id="write_current_run_summary")
     def write_summary(payload: dict) -> dict:
-        return write_current_run_summary(project_root=PROJECT_ROOT, payload=payload)
+        write_current_run_summary(project_root=PROJECT_ROOT, payload=payload)
+        return payload
+
+    # Runs after the summary, so a slow or failed batch never hides a finalized day.
+    @task(task_id="submit_validate_store_llm")
+    def submit_llm(payload: dict) -> dict:
+        if payload["llm"]["submission_status"] == "dry_run":
+            raise AirflowSkipException("dry run: nothing is sent to OpenAI")
+        result = submit_wait_and_store(
+            preflight=payload["llm"],
+            model=LLM_MODEL,
+            internal_batch_id=(
+                f"{get_current_context()['run_id']}:{payload['analysis_date']}"
+            ),
+            migrations_root=PROJECT_ROOT / "sql/migrations",
+            timeout_seconds=LLM_TIMEOUT_SECONDS,
+        )
+        return write_current_run_summary(
+            project_root=PROJECT_ROOT,
+            payload={**payload, "llm": {**payload["llm"], **result}},
+        )
 
     dates = resolve_dates()
     finalizations = catch_up_and_finalize_day.expand(value=dates)
@@ -213,5 +253,6 @@ with DAG(
     ran = run_spark.expand(payload=configured)
     verified = verify_spark.expand(payload=ran)
     stored = store_minio.expand(payload=verified)
-    llm_ready = build_llm_dry_run.expand(payload=stored)
-    write_summary.expand(payload=llm_ready)
+    llm_ready = build_llm_request.expand(payload=stored)
+    summarized = write_summary.expand(payload=llm_ready)
+    submit_llm.expand(payload=summarized)

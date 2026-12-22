@@ -260,3 +260,23 @@ def test_langfuse_sink_requires_keys_without_creating_client(monkeypatch) -> Non
 
     with pytest.raises(ValueError, match="LANGFUSE_PUBLIC_KEY"):
         LangfuseSink()
+
+
+def test_cache_writes_are_billed_at_the_model_rate() -> None:
+    from observability.pricing import batch_pricing
+
+    usage = token_usage_from_openai(
+        {
+            "input_tokens": 54_835,
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 54_832},
+            "output_tokens": 568,
+        }
+    )
+    old, new = (
+        calculate_cost(usage, batch_pricing(model, usage.input_tokens)).total_cost
+        for model in ("gpt-5.6-luna", "gpt-6-luna")
+    )
+    assert old == Decimal("0.0071951")
+    assert new == Decimal("0.00356915")
+    with pytest.raises(ValueError, match="no Batch price"):
+        batch_pricing("unknown", 1)

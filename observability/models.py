@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Iterable
@@ -31,6 +31,8 @@ class TokenUsage:
     total_tokens: int
     cached_input_tokens: int = 0
     reasoning_output_tokens: int = 0
+    # Not compared: OpenAI reports it per response but leaves it out of the Batch total.
+    cache_write_input_tokens: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         for name in (
@@ -39,10 +41,13 @@ class TokenUsage:
             "total_tokens",
             "cached_input_tokens",
             "reasoning_output_tokens",
+            "cache_write_input_tokens",
         ):
             _require_non_negative(name, getattr(self, name))
         if self.cached_input_tokens > self.input_tokens:
             raise ValueError("cached_input_tokens must not exceed input_tokens")
+        if self.cached_input_tokens + self.cache_write_input_tokens > self.input_tokens:
+            raise ValueError("cached and cache-write tokens must not exceed input_tokens")
         if self.reasoning_output_tokens > self.output_tokens:
             raise ValueError("reasoning_output_tokens must not exceed output_tokens")
         if self.total_tokens != self.input_tokens + self.output_tokens:
@@ -69,6 +74,8 @@ class PriceSchedule:
     cached_input_per_million: Decimal
     output_per_million: Decimal
     currency: str = "USD"
+    # None: cache writes cost the same as ordinary input.
+    cache_write_per_million: Decimal | None = None
 
     def __post_init__(self) -> None:
         _require_text("version", self.version)
@@ -82,6 +89,8 @@ class PriceSchedule:
         ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must not be negative")
+        if self.cache_write_per_million is not None and self.cache_write_per_million < 0:
+            raise ValueError("cache_write_per_million must not be negative")
 
 
 @dataclass(frozen=True)
@@ -107,8 +116,14 @@ class CostDetails:
 
 def calculate_cost(usage: TokenUsage, pricing: PriceSchedule) -> CostDetails:
     million = Decimal(1_000_000)
-    uncached_input = usage.input_tokens - usage.cached_input_tokens
-    input_cost = Decimal(uncached_input) * pricing.input_per_million / million
+    written = usage.cache_write_input_tokens
+    uncached_input = usage.input_tokens - usage.cached_input_tokens - written
+    write_rate = pricing.cache_write_per_million
+    if write_rate is None:
+        write_rate = pricing.input_per_million
+    input_cost = (
+        Decimal(uncached_input) * pricing.input_per_million + Decimal(written) * write_rate
+    ) / million
     cached_input_cost = (
         Decimal(usage.cached_input_tokens)
         * pricing.cached_input_per_million
@@ -290,6 +305,7 @@ def sum_usage(values: Iterable[TokenUsage]) -> TokenUsage:
         total_tokens=sum(row.total_tokens for row in rows),
         cached_input_tokens=sum(row.cached_input_tokens for row in rows),
         reasoning_output_tokens=sum(row.reasoning_output_tokens for row in rows),
+        cache_write_input_tokens=sum(row.cache_write_input_tokens for row in rows),
     )
 
 

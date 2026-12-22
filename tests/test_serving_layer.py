@@ -156,7 +156,7 @@ def test_dashboard_can_include_all_analysis_versions(monkeypatch) -> None:
 
     assert result["analysis_version"] == "all"
     assert all(
-        "TRUE" in query and (not params or len(params) == 1)
+        "!~ '^group-daily-ko-'" in query and (not params or len(params) == 1)
         for query, params in connection.cursor_value.executions
     )
 

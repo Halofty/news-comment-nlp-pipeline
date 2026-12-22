@@ -101,6 +101,57 @@ def test_group_daily_batch_builds_one_request_per_selected_group(tmp_path) -> No
     assert manifest["period"] == "2012-02-01"
 
 
+def test_korean_news_batch_never_sends_community_text(tmp_path) -> None:
+    def row(source_name, title, text):
+        return {
+            "source_name": source_name,
+            "community": "immovables" if source_name == "dcinside" else None,
+            "title": title, "text": text, "text_clean": text,
+            "metadata": {"google_news_topic_group": "economy"},
+            "quality_status": "accept",
+            "source_type": "comment" if source_name == "dcinside" else "news",
+        }
+
+    rows = [
+        row("dcinside", "갤러리 제목", "갤러리 본문"),
+        row("web_news", "코스피 산타랠리 기대감", "코스피 산타랠리 기대감"),
+        row("web_news", "경제자유구역\t지정", "경제자유구역 지정"),
+        row("web_news", "코스피 산타랠리 기대감", "코스피 산타랠리 기대감"),
+    ]
+    source = tmp_path / "events"
+    pq.write_to_dataset(pa.Table.from_pylist(rows), root_path=source, partition_cols=["source_type"])
+    config = tmp_path / "groups.yaml"
+    config.write_text(
+        "groups:\n  economy:\n    label: economy-and-society\n    dcinside_galleries: [immovables]\n",
+        encoding="utf-8",
+    )
+    result = build_group_daily_batch(
+        input_path=source,
+        config_path=config,
+        selected_groups=["economy"],
+        analysis_date=date(2026, 12, 21),
+        request_path=tmp_path / "requests.jsonl",
+        manifest_path=tmp_path / "manifest.jsonl",
+        report_path=tmp_path / "report.json",
+        korean_news_only=True,
+    )
+    raw_request = (tmp_path / "requests.jsonl").read_text(encoding="utf-8")
+    body = json.loads(raw_request)["body"]
+    manifest = json.loads((tmp_path / "manifest.jsonl").read_text(encoding="utf-8"))
+
+    assert "갤러리" not in raw_request
+    header, *headlines = body["input"].splitlines()
+    assert json.loads(header) == {
+        "date": "2026-12-21", "group": "economy-and-society", "headlines": 2,
+    }
+    assert sorted(headlines) == ["경제자유구역\t지정", "코스피 산타랠리 기대감"]
+    assert "Reddit" not in body["instructions"]
+    assert result["excluded_community_rows"] == 1
+    assert result["duplicate_headlines"] == 1
+    assert result["groups"] == {"economy": {"reddit": 0, "web_news": 2}}
+    assert manifest["prompt_version"] == result["prompt_version"] == "group-daily-ko-v1-news-headlines"
+
+
 def test_prepare_date_range_configs_creates_isolated_daily_runs(tmp_path) -> None:
     config_dir = tmp_path / "config"
     config_dir.mkdir()

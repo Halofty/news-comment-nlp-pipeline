@@ -10,8 +10,8 @@
 > current MVP는 한국어 Google News `economy`와 DC인사이드 경제·부동산 갤러리를 대상으로
 > 하며, 오늘 데이터는 잠정(provisional), 어제까지는 확정(finalized)으로 분리합니다.
 > 영어 Google News + Reddit API로 만들었던 이전 current 버전은
-> `archive/current-2026-reddit` 브랜치에 보관했습니다. 한국어 LLM 프롬프트가 준비될
-> 때까지 실제 OpenAI 제출(`submit=true`)은 막혀 있습니다.
+> `archive/current-2026-reddit` 브랜치에 보관했습니다. 뉴스 제목용 한국어
+> 프롬프트로 매일 00:10 확정 직후 OpenAI Batch에 제출하고 결과를 PostgreSQL에 저장합니다.
 > 상세는 [current 문서](docs/current/README.md)를 따릅니다.
 
 ## 무엇을 해결하는가

@@ -5,8 +5,12 @@ from pathlib import Path
 
 import streamlit as st
 
-from serving.presentation import format_analysis_rows
-from serving.repository import DEFAULT_ANALYSIS_ROW_LIMIT, load_dashboard_data
+from serving.presentation import format_analysis_rows, format_tones
+from serving.repository import (
+    DEFAULT_ANALYSIS_ROW_LIMIT,
+    load_current_analyses,
+    load_dashboard_data,
+)
 from serving.snapshot import (
     load_current_run_summaries,
     load_latest_provisional,
@@ -15,6 +19,7 @@ from serving.snapshot import (
 
 
 DEFAULT_DSN = "postgresql://news_pipeline:news_pipeline_dev@postgres:5432/news_pipeline"
+SENTIMENT_LABELS = {"positive": "긍정", "neutral": "중립", "negative": "부정"}
 
 
 @st.cache_data(ttl=30)
@@ -25,6 +30,52 @@ def _load_database(dsn: str, analysis_version: str, row_limit: int) -> dict:
         row_limit=row_limit,
         batch_limit=row_limit,
     )
+
+
+@st.cache_data(ttl=30)
+def _load_current_analyses(dsn: str, limit: int) -> list[dict]:
+    return load_current_analyses(dsn=dsn, limit=limit)
+
+
+def _render_current_analyses(rows: list[dict]) -> None:
+    by_date = {row["analysis_date"]: row for row in rows}
+    selected = st.selectbox("분석 날짜", options=list(by_date))
+    row = by_date[selected]
+    st.markdown(f"**{row['summary']}**")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**주요 토픽**")
+        st.markdown("\n".join(f"- {topic}" for topic in row["topics"]))
+        st.caption("키워드: " + ", ".join(row["keywords"]))
+    with right:
+        st.markdown("**감정 비율 (모델 추정치)**")
+        shares = row["sentiment_distribution"] or {}
+        for column, (key, label) in zip(st.columns(3), SENTIMENT_LABELS.items()):
+            column.metric(label, f"{float(shares.get(key, 0)) * 100:.0f}%")
+        st.caption(
+            "제목을 하나씩 센 값이 아니라 모델이 전체를 보고 어림한 값입니다. "
+            f"뉴스 제목만 분석하며 DC인사이드 글은 포함하지 않습니다. 모델: {row['model']}"
+        )
+    with st.expander("감정 근거"):
+        st.write("긍정: " + format_tones(row["positive_tones"]))
+        st.write("부정: " + format_tones(row["negative_tones"]))
+    if len(by_date) > 1:
+        st.markdown("**날짜별 감정 비율 (모델 추정치, %)**")
+        st.line_chart(
+            [
+                {
+                    "날짜": day,
+                    **{
+                        label: float((item["sentiment_distribution"] or {}).get(key, 0)) * 100
+                        for key, label in SENTIMENT_LABELS.items()
+                    },
+                }
+                for day, item in sorted(by_date.items())
+            ],
+            x="날짜",
+            y=list(SENTIMENT_LABELS.values()),
+            color=["#2a78d6", "#8a8a8a", "#d64545"],
+        )
 
 
 @st.cache_data(ttl=15)
@@ -136,6 +187,17 @@ def main() -> None:
             st.dataframe(data["batches"], width="stretch", hide_index=True)
 
     if data_scope == "Current 2026":
+        st.subheader("일별 뉴스 분석")
+        try:
+            current_analyses = _load_current_analyses(dsn, analysis_row_limit)
+        except Exception as error:
+            st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
+        else:
+            if current_analyses:
+                _render_current_analyses(current_analyses)
+            else:
+                st.info("아직 저장된 일별 분석이 없습니다. 매일 00:10 이후 자동으로 추가됩니다.")
+
         st.subheader("오늘 (잠정)")
         provisional = _load_provisional(
             os.getenv("CURRENT_PROVISIONAL_ROOT", "data/provisional/current")

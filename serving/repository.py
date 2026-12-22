@@ -68,6 +68,16 @@ ORDER BY analyses.analyzed_at DESC, analyses.event_id
 LIMIT %s
 """
 
+CURRENT_ANALYSES_SQL = """
+SELECT
+    split_part(event_id, ':', 3) AS analysis_date, summary, topics, keywords,
+    sentiment_distribution, positive_tones, negative_tones, model
+FROM document_analyses
+WHERE prompt_version ~ '^group-daily-ko-' AND event_id ~ '^period:economy:'
+ORDER BY analysis_date DESC, analyzed_at DESC
+LIMIT %s
+"""
+
 
 ANALYSIS_VERSIONS = ("v3", "v2", "v1", "all")
 DEFAULT_ANALYSIS_ROW_LIMIT = 50
@@ -77,10 +87,12 @@ DEFAULT_BATCH_ROW_LIMIT = 50
 def _version_filter(version: str, *, alias: str) -> tuple[str, tuple[str, ...]]:
     if version not in ANALYSIS_VERSIONS:
         raise ValueError(f"analysis_version must be one of {ANALYSIS_VERSIONS}")
+    # These versions cover the 2012 archive; current Korean results must not mix in.
+    archive_only = f"{alias}.prompt_version !~ '^group-daily-ko-'"
     if version == "all":
-        return "TRUE", ()
+        return archive_only, ()
     # Prompt names use tokens such as ``daily-v1`` and ``group-daily-v3-*``.
-    return f"{alias}.prompt_version ~ %s", (rf"(^|-){version}($|-)",)
+    return f"{archive_only} AND {alias}.prompt_version ~ %s", (rf"(^|-){version}($|-)",)
 
 
 def _serialize(value: Any) -> Any:
@@ -211,3 +223,25 @@ def load_dashboard_data(
         "batches": batches,
         "analyses": analyses,
     }
+
+
+def load_current_analyses(*, dsn: str, limit: int) -> list[dict[str, Any]]:
+    """Daily results of the Korean headline prompt, newest date first."""
+    import psycopg
+
+    with psycopg.connect(dsn) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(CURRENT_ANALYSES_SQL, (limit,))
+            return _rows(
+                cursor,
+                (
+                    "analysis_date",
+                    "summary",
+                    "topics",
+                    "keywords",
+                    "sentiment_distribution",
+                    "positive_tones",
+                    "negative_tones",
+                    "model",
+                ),
+            )

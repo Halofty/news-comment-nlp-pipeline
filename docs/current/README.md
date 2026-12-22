@@ -54,7 +54,7 @@ Google News 날짜 검색의 시간대 불일치)는 현재 버전에서 고쳤�
 다음 날 00:10 KST (current_daily_pipeline)
   00:00 경계까지 catch-up → 전날 partition 확정 → 해당 날짜 provisional 삭제
         ↓
-  Kafka → Spark → MinIO → LLM dry-run → 요약 → Streamlit
+  Kafka → Spark → MinIO → LLM 요청 → 요약 → OpenAI Batch 제출·검증·PostgreSQL 저장 → Streamlit
 ```
 
 - 자동 실행의 `source_mode`는 `CURRENT_SOURCE_MODE` 환경변수(기본 `live`)를 따른다.
@@ -65,7 +65,20 @@ Google News 날짜 검색의 시간대 불일치)는 현재 버전에서 고쳤�
 - 수동 확정 실행은 `start_date`~`end_date`를 받아 날짜별 mapped task로 처리한다.
   DC인사이드는 목록 페이지를 거슬러 올라갈 수 있어 지난 날짜 catch-up이 가능하다
   (갤러리당 최대 50페이지, 연속된 누락 구간은 한 window로 합쳐 한 번만 내려감).
+- catch-up은 정기 window(05분·35분)를 이어 붙인 뒤 실제로 빈 구간만 다시 받는다. 2026-12-23
+  이전에는 매일 하루 전체를 다시 받았다(12-21 기준 DC 1,797건 재요청, 새 글 4건).
+- 목록에서 본 글이 본문 요청 전에 삭제되면(404) 건너뛰고 manifest `deleted_posts`에 센다.
+  429·5xx·연결 오류·빈 페이지는 3회까지 시도한 뒤 실패한다.
 - raw 수집이 불완전하면 downstream을 열지 않고 실패 알림을 보낸다.
+
+## 한국어 일일 분석 프롬프트
+
+- `build_group_daily_batch(korean_news_only=True)`가 확정된 하루의 뉴스 제목으로 요청 1건을 만든다.
+- DC인사이드 글은 요청에 넣지 않는다. 뺀 건수는 `preflight.json`의 `excluded_community_rows`에
+  남는다. 이용약관을 확인하기 전에는 커뮤니티 원문을 외부 LLM에 보내지 않는다.
+- 같은 제목(보도자료 전재)은 한 번만 보낸다(`duplicate_headlines`).
+- 결과 schema는 v3 그대로이고 토픽·키워드·요약은 한국어, tone 이름은 영어다.
+- 2026-12-21 실측: 제목 1,903건, 약 5만 token, `gpt-6-luna` Batch로 하루 약 $0.004.
 
 ## 오늘·어제 데이터 구분
 
@@ -88,9 +101,9 @@ provisional은 complete window만 읽고, 빌드 시각 이후 이벤트는 제�
 | 3 | Google News 한국어 collector (Pacific 날짜 보정, 최근 window는 `when:Nh`) | 완료(2026-11-11 실제 수집 확인) |
 | 4 | DC인사이드 갤러리 collector (robots.txt 강제, 작성자 제외) | 완료(2026-11-11 실제 30분 window 수집 확인) |
 | 5 | MinIO raw 저장과 completeness gate | 완료 |
-| 6 | `current_raw_ingestion` DAG + provisional 갱신 | 코드 완료, Airflow 실행 검증 필요 |
-| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | 코드 완료, live 모드로 하루 이상 자동 실행 검증 필요 |
-| 8 | 한국어 LLM 프롬프트 | 진행 전. 현재 group_daily 프롬프트는 Reddit/영어 기준이라 `submit=true`는 막혀 있다 |
+| 6 | `current_raw_ingestion` DAG + provisional 갱신 | 완료(2026-12-23 기준 Airflow 4,040회 중 1회 실패) |
+| 7 | 자동 D-1·수동 날짜 범위 finalization DAG | live 자동 실행 중. 88회 중 8회 실패, 원인 수정 후 해당 8일 재확정(2026-12-23) |
+| 8 | 한국어 LLM 프롬프트 | 뉴스 제목용 `group-daily-ko-v1-news-headlines` 완료. scheduled live 실행은 자동으로 제출·검증·저장하고, 수동 실행은 `submit=true`일 때만 제출한다. 모델은 `gpt-6-luna`(Batch, 하루 약 $0.004)이고 `OPENAI_MODEL` 환경변수와 무관하게 DAG에 고정돼 있다. 예상 비용이 하루 $0.05를 넘으면 제출하지 않는다. 감정 비율은 모델 추정치다. 결과는 Streamlit `Current 2026` 화면의 '일별 뉴스 분석'에 나온다 |
 
 ### 현재 구현 파일
 
