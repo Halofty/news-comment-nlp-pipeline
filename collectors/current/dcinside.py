@@ -18,6 +18,7 @@ BASE_URL = "https://gall.dcinside.com"
 USER_AGENT = "news-comment-nlp-pipeline/0.3 (research; current data collector)"
 # 경제 갤러리, 부동산 갤러리. stock_new* is disallowed by robots.txt.
 DEFAULT_GALLERIES = ("economy", "immovables")
+FETCH_ATTEMPTS = 3
 
 
 def galleries_from_env() -> tuple[str, ...]:
@@ -129,18 +130,32 @@ def collect_dcinside_window(
     client.headers["User-Agent"] = USER_AGENT
 
     def fetch(path: str) -> str:
-        response = client.get(BASE_URL + path, timeout=timeout)
-        response.raise_for_status()
-        if delay_seconds:
-            time.sleep(delay_seconds)
-        return response.text
+        """GET with backoff for 429, 5xx, connection errors and empty pages."""
+        for attempt in range(1, FETCH_ATTEMPTS + 1):
+            last = attempt == FETCH_ATTEMPTS
+            try:
+                response = client.get(BASE_URL + path, timeout=timeout)
+            except (requests.ConnectionError, requests.Timeout):
+                if last:
+                    raise
+            else:
+                transient = response.status_code == 429 or response.status_code >= 500
+                if not transient or last:
+                    response.raise_for_status()
+                    if response.text.strip():
+                        time.sleep(delay_seconds)
+                        return response.text
+                    if last:
+                        raise RuntimeError(f"dcinside returned an empty page: {path}")
+            time.sleep(delay_seconds * 5 * attempt)
+        raise AssertionError("unreachable")
 
     rules = parse_robots(fetch("/robots.txt"))
     collected_at = utc_now_iso()
     raw_rows: list[dict[str, Any]] = []
     events: dict[str, dict[str, Any]] = {}
     requests_made = 1
-    received = rejected = duplicates = robots_skipped = 0
+    received = rejected = duplicates = robots_skipped = deleted = 0
     truncated: list[str] = []
 
     for gallery in selected:
@@ -172,8 +187,16 @@ def collect_dcinside_window(
                 robots_skipped += 1
                 rejected += 1
                 continue
-            body = parse_view_body(fetch(view_path))
             requests_made += 1
+            try:
+                body = parse_view_body(fetch(view_path))
+            except requests.HTTPError as error:
+                if error.response is None or error.response.status_code != 404:
+                    raise
+                # Deleted between the list page and this request: not a collection gap.
+                deleted += 1
+                rejected += 1
+                continue
             # Author nickname, user id and IP prefix are never read or stored.
             raw = {
                 "gallery": gallery,
@@ -237,6 +260,7 @@ def collect_dcinside_window(
             "galleries": list(selected),
             "truncated_galleries": truncated,
             "robots_skipped_posts": robots_skipped,
+            "deleted_posts": deleted,
             "raw_rows_exclude_author_fields": True,
         },
     )

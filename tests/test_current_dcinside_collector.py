@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
+import requests
 
 from collectors.current.dcinside import (
     collect_dcinside_window,
@@ -51,11 +52,13 @@ VIEW_PAGE = """<div class="write_div" style="width:900px;">
 
 
 class _Response:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, status_code: int = 200) -> None:
         self.text = text
+        self.status_code = status_code
 
     def raise_for_status(self) -> None:
-        pass
+        if self.status_code >= 400:
+            raise requests.HTTPError(str(self.status_code), response=self)
 
 
 class _Session:
@@ -103,6 +106,45 @@ def test_dcinside_collects_window_posts_without_author_fields() -> None:
     assert result.manifest.status == "complete"
     assert result.manifest.received == 2
     assert result.manifest.metadata["robots_skipped_posts"] == 1
+
+
+class _ViewSession(_Session):
+    """Serves the given responses, in order, for post pages."""
+
+    def __init__(self, *views: _Response) -> None:
+        super().__init__()
+        self.views = list(views)
+
+    def get(self, url: str, **kwargs) -> _Response:
+        response = super().get(url, **kwargs)
+        return self.views.pop(0) if "/board/view/" in url else response
+
+
+def _collect(session: _Session):
+    return collect_dcinside_window(
+        WINDOW, galleries=["economy"], session=session, delay_seconds=0
+    )
+
+
+def test_post_deleted_after_listing_does_not_fail_the_window() -> None:
+    result = _collect(_ViewSession(_Response("", 404)))
+    assert result.events == ()
+    assert result.manifest.status == "complete"
+    assert result.manifest.metadata["deleted_posts"] == 1
+
+
+def test_transient_errors_and_empty_pages_are_retried() -> None:
+    result = _collect(_ViewSession(_Response("", 520), _Response(""), _Response(VIEW_PAGE)))
+    assert len(result.events) == 1
+    assert result.manifest.metadata["deleted_posts"] == 0
+
+
+@pytest.mark.parametrize("status_code,attempts", [(503, 3), (403, 1)])
+def test_other_http_errors_still_fail_the_window(status_code, attempts) -> None:
+    session = _ViewSession(*[_Response("", status_code)] * 3)
+    with pytest.raises(requests.HTTPError):
+        _collect(session)
+    assert 3 - len(session.views) == attempts
 
 
 def test_dcinside_refuses_robots_blocked_gallery() -> None:

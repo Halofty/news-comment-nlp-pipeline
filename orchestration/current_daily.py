@@ -111,6 +111,14 @@ def missing_collection_windows(
         window_start = datetime.fromisoformat(str(manifest["window_start"]))
         window_end = datetime.fromisoformat(str(manifest["window_end"]))
         complete_ranges.append((window_start, window_end))
+    # Scheduled windows run :05-:35, so a :00-:30 slot is only covered by two of them
+    # together: join touching ranges before checking the slots.
+    merged: list[tuple[datetime, datetime]] = []
+    for window_start, window_end in sorted(complete_ranges):
+        if merged and window_start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], window_end))
+        else:
+            merged.append((window_start, window_end))
 
     missing: list[CollectionWindow] = []
     current = start
@@ -119,7 +127,7 @@ def missing_collection_windows(
         window_end = min(current + step, end)
         covered = any(
             known_start <= current and known_end >= window_end
-            for known_start, known_end in complete_ranges
+            for known_start, known_end in merged
         )
         if not covered:
             missing.append(CollectionWindow(current, window_end))

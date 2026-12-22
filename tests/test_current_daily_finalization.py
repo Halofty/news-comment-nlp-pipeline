@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -158,6 +158,32 @@ def test_finalization_fails_closed_for_collection_gap(tmp_path, monkeypatch) -> 
 
     with pytest.raises(RuntimeError, match="google_news collection gap"):
         finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
+
+
+def test_offset_windows_jointly_cover_slots_and_only_real_gaps_are_missing(tmp_path) -> None:
+    root = tmp_path / "data/raw/current/google-news/collected_date=2026-09-23"
+    first = datetime.fromisoformat("2026-09-22T23:35:00+09:00")
+    for index in range(49):  # :05-:35 schedule, 23:35 the day before to 00:05 the day after
+        if index == 20:  # 09:35-10:05 was never collected
+            continue
+        start = first + timedelta(minutes=30 * index)
+        directory = root / f"window_start={index:02d}"
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "window_start": start.isoformat(),
+                    "window_end": (start + timedelta(minutes=30)).isoformat(),
+                    "status": "complete",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    missing = missing_collection_windows(
+        project_root=tmp_path, analysis_date=date(2026, 9, 23), source="google_news"
+    )
+    assert [window.start.strftime("%H:%M") for window in missing] == ["09:30", "10:00"]
 
 
 def test_fixture_catch_up_fills_day_and_finalizes_without_api_keys(
