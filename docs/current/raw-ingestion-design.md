@@ -116,8 +116,14 @@ raw/current/
 
 ## 6. Google News 수집 규칙
 
-- MVP에서는 `economy` 대주제만 같은 30분 ingestion Run에서 수집한다.
-- 한국어 검색(`hl=ko`, `gl=KR`)과 keyword `경제`·`증시`·`금리`·`물가`를 쓴다.
+- 같은 30분 ingestion Run에서 `economy` 대주제와 Stock-Lab 한국 업종 책상 묶음 10개(`desk_kr_*`, 2026-12-24~)를 수집한다.
+- 한국어 검색(`hl=ko`, `gl=KR`)을 쓴다. `economy`는 keyword `경제`·`증시`·`금리`·`물가`다. 책상 묶음의 keyword는
+  `collectors/current/google_news.py`의 `TOPIC_GROUPS`에 있다(예: `desk_kr_semis` = 반도체 · HBM · 파운드리 · D램 · 낸드).
+- 여러 묶음이 같은 기사를 돌려주면 event는 하나다. `google_news_topic_group`에 묶음을 쉼표로 모두 적는다(`economy,desk_kr_semis`).
+- **LLM 일별 분석은 `economy` 묶음만 읽는다**(`group_daily`가 태그로 고른다). 책상 묶음은 Stock-Lab의 종목별 제목 언급 수
+  (`stock_lab.altdata`의 `news_count`)에만 쓰여서 LLM 비용이 늘지 않는다. 요청은 30분마다 1개에서 11개로 는다(요청 사이 1초).
+- 책상 묶음의 요청이 막히거나 깨지면(429 등) 그 묶음만 건너뛰고 manifest `failed_groups`에 적는다. `economy`가 실패하면
+  지금처럼 window 전체가 실패한다. 그래서 책상 묶음 때문에 기존 수집이 멈추지 않는다.
 - `after:`/`before:` 날짜는 `hl=ko`에서도 US Pacific 날짜로 해석된다(2026-11-11 확인:
   `after:2026-11-09`가 KST 11-09 17:00~11-10 17:00을 반환). 따라서 window와 겹치는
   Pacific 날짜를 모두 조회하고, KST 날짜 필터는 확정 단계에서 적용한다.
