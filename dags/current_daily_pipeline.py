@@ -34,6 +34,7 @@ from orchestration.spark_batch import (
     verify_kafka_report,
 )
 from llm_analysis.group_daily import build_group_daily_batch
+from serving.export import NEWS_DAILY_EXPORT, export_news_daily
 
 PROJECT_ROOT = Path("/opt/airflow/project")
 KST = ZoneInfo("Asia/Seoul")
@@ -235,6 +236,9 @@ with DAG(
             ),
             migrations_root=PROJECT_ROOT / "sql/migrations",
             timeout_seconds=LLM_TIMEOUT_SECONDS,
+        )
+        export_news_daily(
+            dsn=os.environ["POSTGRES_DSN"], output=PROJECT_ROOT / NEWS_DAILY_EXPORT
         )
         return write_current_run_summary(
             project_root=PROJECT_ROOT,

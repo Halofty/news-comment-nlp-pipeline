@@ -71,7 +71,8 @@ LIMIT %s
 CURRENT_ANALYSES_SQL = """
 SELECT
     split_part(event_id, ':', 3) AS analysis_date, summary, topics, keywords,
-    sentiment_distribution, positive_tones, negative_tones, model
+    sentiment_distribution, positive_tones, negative_tones, model,
+    polarization_score
 FROM document_analyses
 WHERE prompt_version ~ '^group-daily-ko-' AND event_id ~ '^period:economy:'
 ORDER BY analysis_date DESC, analyzed_at DESC
@@ -243,5 +244,6 @@ def load_current_analyses(*, dsn: str, limit: int) -> list[dict[str, Any]]:
                     "positive_tones",
                     "negative_tones",
                     "model",
+                    "polarization_score",
                 ),
             )
