@@ -21,6 +21,13 @@ DEFAULT_GALLERIES = ("economy", "immovables")
 FETCH_ATTEMPTS = 3
 
 
+class DcinsideAccessDenied(requests.HTTPError):
+    """The site answered 403 to robots.txt or a gallery list: it refuses this collector.
+
+    Never retried or worked around. A 403 on a single post is not this error.
+    """
+
+
 def galleries_from_env() -> tuple[str, ...]:
     value = os.getenv("DCINSIDE_GALLERIES", "")
     galleries = tuple(item.strip() for item in value.split(",") if item.strip())
@@ -139,6 +146,10 @@ def collect_dcinside_window(
                 if last:
                     raise
             else:
+                if response.status_code == 403 and not path.startswith("/board/view/"):
+                    raise DcinsideAccessDenied(
+                        f"403 Forbidden: {BASE_URL + path}", response=response
+                    )
                 transient = response.status_code == 429 or response.status_code >= 500
                 if not transient or last:
                     response.raise_for_status()

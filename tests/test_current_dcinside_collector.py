@@ -6,6 +6,7 @@ import pytest
 import requests
 
 from collectors.current.dcinside import (
+    DcinsideAccessDenied,
     collect_dcinside_window,
     parse_robots,
     robots_allows,
@@ -145,6 +146,22 @@ def test_other_http_errors_still_fail_the_window(status_code, attempts) -> None:
     with pytest.raises(requests.HTTPError):
         _collect(session)
     assert 3 - len(session.views) == attempts
+
+
+def test_refused_gallery_list_is_access_denied_and_asked_once() -> None:
+    class _Refused(_Session):
+        def get(self, url: str, **kwargs) -> _Response:
+            response = super().get(url, **kwargs)
+            return _Response("", 403) if "/board/lists/" in url else response
+
+    session = _Refused()
+    with pytest.raises(DcinsideAccessDenied, match="403"):
+        _collect(session)
+    assert len(session.paths) == 2  # robots.txt and one list request
+
+    with pytest.raises(requests.HTTPError) as single_post:
+        _collect(_ViewSession(_Response("", 403)))
+    assert not isinstance(single_post.value, DcinsideAccessDenied)
 
 
 def test_dcinside_refuses_robots_blocked_gallery() -> None:

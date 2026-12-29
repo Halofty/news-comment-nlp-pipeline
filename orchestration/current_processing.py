@@ -39,6 +39,7 @@ def prepare_current_processing_payload(
         "input_file": input_file,
         "expected_rows": stored_rows,
         "source_rows": dict(finalized["source_rows"]),
+        "unavailable_sources": dict(finalized.get("unavailable_sources") or {}),
         "source_mode": str(
             finalization.get("catch_up", {}).get("source_mode", "unknown")
         ),
@@ -88,6 +89,7 @@ def write_current_run_summary(
         "analysis_date": payload["analysis_date"],
         "source_mode": payload["source_mode"],
         "source_rows": payload["source_rows"],
+        "unavailable_sources": payload.get("unavailable_sources") or {},
         "expected_rows": payload["expected_rows"],
         "finalization_manifest": payload["finalization_manifest"],
         "kafka": payload.get("kafka_publication"),
