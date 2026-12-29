@@ -233,6 +233,8 @@ def main() -> None:
                 "LLM 상태",
                 str((latest_current.get("llm") or {}).get("submission_status", "unknown")),
             )
+            for source, reason in (latest_current.get("unavailable_sources") or {}).items():
+                st.warning(f"{source} 없이 확정한 날짜입니다. 사이트가 접근을 거부했습니다: {reason}")
             st.dataframe(current, width="stretch", hide_index=True)
 
     st.subheader("Airflow end-to-end 실행 snapshot")

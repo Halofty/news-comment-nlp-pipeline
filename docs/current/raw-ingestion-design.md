@@ -120,6 +120,7 @@ raw/current/
 - 한국어 검색(`hl=ko`, `gl=KR`)을 쓴다. `economy`는 keyword `경제`·`증시`·`금리`·`물가`다. 책상 묶음의 keyword는
   `collectors/current/google_news.py`의 `TOPIC_GROUPS`에 있다(예: `desk_kr_semis` = 반도체 · HBM · 파운드리 · D램 · 낸드).
 - 여러 묶음이 같은 기사를 돌려주면 event는 하나다. `google_news_topic_group`에 묶음을 쉼표로 모두 적는다(`economy,desk_kr_semis`).
+  서로 다른 window에서 찾은 묶음도 일별 확정에서 합친다.
 - **LLM 일별 분석은 `economy` 묶음만 읽는다**(`group_daily`가 태그로 고른다). 책상 묶음은 Stock-Lab의 종목별 제목 언급 수
   (`stock_lab.altdata`의 `news_count`)에만 쓰여서 LLM 비용이 늘지 않는다. 요청은 30분마다 1개에서 11개로 는다(요청 사이 1초).
 - 책상 묶음의 요청이 막히거나 깨지면(429 등) 그 묶음만 건너뛰고 manifest `failed_groups`에 적는다. `economy`가 실패하면
@@ -175,6 +176,18 @@ raw/current/
 
 조건을 만족하지 못하면 downstream task를 실행하지 않고 실패 알림을 보낸다. 일부
 source만 조용히 제외한 채 일별 분석을 성공 처리하지 않는다.
+
+예외(2026-12-29 결정): DC인사이드가 robots.txt나 갤러리 목록에 403을 주면 접근 거부로 보고 그날은 뉴스만으로
+확정한다. LLM 분석은 뉴스만 쓰기 때문이다. 그날 일부만 모은 DC 글도 넣지 않고, 확정 manifest의
+`unavailable_sources`에 이유를 남긴다. 개별 글의 403, 5xx, 부분 수집은 지금처럼 확정을 막는다.
+
+- 판정 시점은 확정 실행이 빈 구간을 다시 받을 때다. 그때 403이면, 그 날짜에 이미 모은 글이나 `partial` window가
+  있어도 뉴스만으로 확정한다. 모은 글은 raw에 남는다.
+- 뉴스만으로 확정할 때마다 DC cursor를 그날 끝으로 옮긴다. 접근이 풀린 뒤 첫 window가 차단 기간 전체가 되는 것을
+  줄이기 위해서다.
+- 남은 한계: 확정 없이 약 2일 이상 밀린 상태에서 접근이 풀리면 첫 window가 50페이지를 넘어 `partial`로 남고 확정이
+  막힌다. 저절로 풀리지 않고 이후 날짜도 막히므로, DC cursor를 옮기고 그 `partial` manifest를 직접 정리해야 한다.
+  뉴스만으로 확정한 날을 며칠 뒤 DC까지 넣어 재확정할 때도 같다(기존 확정본은 유지된다).
 
 ## 9. 색인 지연과 수정 데이터
 

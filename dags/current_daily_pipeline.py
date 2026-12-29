@@ -108,7 +108,9 @@ with DAG(
             source_mode=source_mode,
         )
         finalized = finalize_current_day(
-            project_root=PROJECT_ROOT, analysis_date=selected_date
+            project_root=PROJECT_ROOT,
+            analysis_date=selected_date,
+            unavailable_sources=catch_up["unavailable_sources"],
         )
         return {"catch_up": catch_up, "finalized": finalized}
 

@@ -12,6 +12,7 @@ from core.events import parse_event_time, validate_event
 from storage.collection_cursor import FileCollectionCursorStore
 from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
+from collectors.current.dcinside import DcinsideAccessDenied
 from collectors.current.models import CollectionWindow
 from orchestration.current_ingestion import collect_dcinside_raw, collect_google_news_raw
 
@@ -143,6 +144,7 @@ def catch_up_current_day(
     interval_minutes: int = 30,
 ) -> dict[str, Any]:
     results: dict[str, list[dict[str, Any]]] = {source: [] for source in CURRENT_SOURCES}
+    unavailable: dict[str, str] = {}
     for source in CURRENT_SOURCES:
         # Contiguous gaps are collected as one window so paging sources (DC Inside)
         # walk their list once instead of once per 30-minute slice.
@@ -165,11 +167,15 @@ def catch_up_current_day(
                     source_mode=source_mode,
                 )
             else:
-                result = collect_dcinside_raw(
-                    project_root=project_root,
-                    requested_window=window,
-                    source_mode=source_mode,
-                )
+                try:
+                    result = collect_dcinside_raw(
+                        project_root=project_root,
+                        requested_window=window,
+                        source_mode=source_mode,
+                    )
+                except DcinsideAccessDenied as error:
+                    unavailable[source] = str(error)
+                    break
             if result["status"] != "complete":
                 raise RuntimeError(
                     f"catch-up produced incomplete {source} window: {window.to_dict()}"
@@ -182,15 +188,18 @@ def catch_up_current_day(
             source: len(source_results)
             for source, source_results in results.items()
         },
+        "unavailable_sources": unavailable,
     }
 
 
-def verify_daily_completeness(*, project_root: Path, analysis_date: date) -> dict[str, Any]:
-    """Fail closed unless both source cursors and stored windows cover the KST day."""
+def verify_daily_completeness(
+    *, project_root: Path, analysis_date: date, sources_required: Iterable[str] = CURRENT_SOURCES
+) -> dict[str, Any]:
+    """Fail closed unless every required source's cursor and stored windows cover the KST day."""
     start, end = _day_bounds(analysis_date)
     cursor_store = FileCollectionCursorStore(project_root / "data/raw/current/_state")
     sources: dict[str, Any] = {}
-    for source in CURRENT_SOURCES:
+    for source in sources_required:
         cursor = cursor_store.load(source)
         if cursor is None:
             raise RuntimeError(f"{source} cursor is missing")
@@ -269,7 +278,19 @@ def _dedup_events(
     ):
         input_rows += 1
         source_rows[SOURCE_ROW_KEYS[event["source_name"]]] += 1
-        unique.setdefault(str(event["event_id"]), event)
+        kept = unique.setdefault(str(event["event_id"]), event)
+        # Another window may have found the same article through other keyword groups;
+        # group_daily and Stock-Lab select by this tag, so keep the union.
+        tags = [
+            tag
+            for row in (kept, event)
+            for tag in str(row["metadata"].get("google_news_topic_group") or "").split(",")
+            if tag
+        ]
+        if tags:
+            merged = ",".join(dict.fromkeys(tags))
+            kept["metadata"]["google_news_topic_group"] = merged
+            kept["metadata"]["matched_keywords"] = merged
     return unique, source_rows, input_rows
 
 
@@ -337,12 +358,25 @@ def build_provisional_current_day(
     return manifest
 
 
-def finalize_current_day(*, project_root: Path, analysis_date: date) -> dict[str, Any]:
-    gate = verify_daily_completeness(project_root=project_root, analysis_date=analysis_date)
+def finalize_current_day(
+    *,
+    project_root: Path,
+    analysis_date: date,
+    unavailable_sources: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Finalize a day. A source that refused access (catch_up_current_day reports it) is left
+    out entirely, partial windows included, and named in the manifest. News is always required."""
+    unavailable = dict(unavailable_sources or {})
+    if set(unavailable) - {"dcinside"}:
+        raise ValueError(f"these sources cannot be skipped: {sorted(unavailable)}")
+    required = [source for source in CURRENT_SOURCES if source not in unavailable]
+    gate = verify_daily_completeness(
+        project_root=project_root, analysis_date=analysis_date, sources_required=required
+    )
     start, end = _day_bounds(analysis_date)
     events_paths = [
         window["events_path"]
-        for source in CURRENT_SOURCES
+        for source in required
         for window in gate["sources"][source]["windows"]
     ]
     unique, source_rows, input_rows = _dedup_events(
@@ -360,6 +394,7 @@ def finalize_current_day(*, project_root: Path, analysis_date: date) -> dict[str
         "stored_rows": len(unique),
         "duplicate_rows": input_rows - len(unique),
         "source_rows": source_rows,
+        "unavailable_sources": unavailable,
         "events_path": str(events_path.relative_to(project_root)),
         "events_sha256": _sha256(events_path),
         "finalized_at": datetime.now(tz=KST).isoformat(),
@@ -374,6 +409,16 @@ def finalize_current_day(*, project_root: Path, analysis_date: date) -> dict[str
         result = publish_artifact_if_enabled(path)
         if result is not None:
             publications.append(result.to_dict())
+    # The day is closed without these sources: move their cursor past it, or the first window
+    # after access returns would span the whole outage and exceed the paging limit.
+    cursor_store = FileCollectionCursorStore(project_root / "data/raw/current/_state")
+    for source in unavailable:
+        cursor = cursor_store.load(source)
+        if cursor is None or datetime.fromisoformat(cursor["window_end"]) < end:
+            cursor_store.advance(
+                source=source, window_end=end, metadata={"skipped": unavailable[source]}
+            )
+            publish_artifact_if_enabled(cursor_store.path_for(source))
     # The finalized partition replaces today's provisional view of the same date.
     shutil.rmtree(_provisional_dir(project_root, analysis_date), ignore_errors=True)
     return {**manifest, "manifest_path": str(manifest_path.relative_to(project_root)), "published": publications}

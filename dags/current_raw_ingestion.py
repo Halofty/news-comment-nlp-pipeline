@@ -6,7 +6,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from airflow.sdk import DAG, Param, get_current_context, task
+from airflow.sdk.exceptions import AirflowFailException
 
+from collectors.current.dcinside import DcinsideAccessDenied
 from collectors.current.models import CollectionWindow
 from orchestration.current_daily import build_provisional_current_day
 from orchestration.current_ingestion import (
@@ -73,14 +75,18 @@ with DAG(
     @task(task_id="collect_dcinside")
     def collect_dcinside(payload: dict[str, str]) -> dict:
         source_mode = str(get_current_context()["params"]["source_mode"])
-        return collect_dcinside_raw(
-            project_root=PROJECT_ROOT,
-            requested_window=CollectionWindow(
-                datetime.fromisoformat(payload["window_start"]),
-                datetime.fromisoformat(payload["window_end"]),
-            ),
-            source_mode=source_mode,
-        )
+        try:
+            return collect_dcinside_raw(
+                project_root=PROJECT_ROOT,
+                requested_window=CollectionWindow(
+                    datetime.fromisoformat(payload["window_start"]),
+                    datetime.fromisoformat(payload["window_end"]),
+                ),
+                source_mode=source_mode,
+            )
+        except DcinsideAccessDenied as error:
+            # The site said no: fail now instead of asking again with task retries.
+            raise AirflowFailException(str(error)) from error
 
     @task(task_id="refresh_provisional_today", trigger_rule="all_done")
     def refresh_provisional(payload: dict[str, str]) -> dict:

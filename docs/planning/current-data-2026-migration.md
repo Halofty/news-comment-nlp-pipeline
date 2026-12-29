@@ -62,8 +62,8 @@ Google News와 커뮤니티 raw 데이터는 당일 30분마다 함께 수집한
 | 5 | current 일별 DAG 연결 | raw ingestion과 completeness gate·일별 확정 구현; 기존 Kafka 이후 경로 연결 필요 | 완료(실 Kafka→Spark→MinIO→LLM dry-run 전체 체인 live 검증) |
 | 6 | D-1 자동 실행 | 00:10 KST schedule·수동 날짜 범위·멱등 확정 구현; 실제 Airflow/Slack 검증 필요 | 부분 완료(00:10 cron 자동 발화·수동 backfill 모두 live 검증; `current_raw_ingestion`의 30분 cron도 live 검증하며 Airflow 3 zero-width data_interval·pendulum tzinfo 버그 2건을 발견·수정, [상세](../current/raw-ingestion-design.md#current_raw_ingestion-dag의-두-가지-실제-버그와-수정); Slack 실패 경로는 historical과 동일 함수 재사용만 확인, 이 DAG에서 직접 재현은 안 함) |
 | 7 | dashboard current view | 최근 7·30일, source 건수·수집 지연·확정 상태 표시 | 완료(브라우저로 실제 실행 결과 렌더링 확인) |
-| 8 | 당일 provisional | 확정 결과와 분리된 저장·표시, 확정 시 교체 | 진행 중(코드·테스트·대시보드 완료, Airflow 실행 검증 필요) |
-| 9 | 한국어 LLM 프롬프트 | group_daily 프롬프트·가중치 이름을 한국어 커뮤니티 기준으로 교체 후 `submit=true` 허용 | 후속 |
+| 8 | 당일 provisional | 확정 결과와 분리된 저장·표시, 확정 시 교체 | 완료(30분마다 자동 갱신, 확정 시 삭제를 실제 실행으로 확인) |
+| 9 | 한국어 LLM 프롬프트 | 뉴스 제목용 한국어 프롬프트로 매일 자동 제출 | 완료([현재 상태](../current/README.md#구현-단계)) |
 
 한 번에 하나의 단계만 진행 중으로 표시한다. 코드, 자동 테스트, 실제 소규모 실행 결과와
 문서가 모두 있어야 완료로 바꾼다.

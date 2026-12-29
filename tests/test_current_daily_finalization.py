@@ -249,3 +249,93 @@ def test_provisional_today_is_built_then_replaced_by_finalization(
     _advance_cursors(tmp_path)
     finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
     assert load_latest_provisional(data_root=tmp_path / "data/provisional/current") is None
+
+
+def test_duplicate_article_keeps_topic_groups_of_every_window(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
+    rows = []
+    for tags in ("desk_kr_semis", "economy,desk_kr_semis"):
+        row = _event("web_news", "same", "2026-09-23T12:00:00Z")
+        row["metadata"] = {"google_news_topic_group": tags, "matched_keywords": tags}
+        rows.append(row)
+    _write_window(tmp_path, "google_news", rows)
+    _write_window(tmp_path, "dcinside", [_event("dcinside", "p", "2026-09-23T12:00:00Z")])
+    _advance_cursors(tmp_path)
+
+    finalized = finalize_current_day(project_root=tmp_path, analysis_date=date(2026, 9, 23))
+    stored = [
+        json.loads(line)
+        for line in (tmp_path / finalized["events_path"]).read_text(encoding="utf-8").splitlines()
+    ]
+    news = next(row for row in stored if row["source_name"] == "web_news")
+    assert news["metadata"]["google_news_topic_group"] == "desk_kr_semis,economy"
+    assert news["metadata"]["matched_keywords"] == "desk_kr_semis,economy"
+    community = next(row for row in stored if row["source_name"] == "dcinside")
+    assert community["metadata"] == {}
+
+
+def test_day_is_finalized_from_news_only_when_dcinside_refuses_access(
+    tmp_path, monkeypatch
+) -> None:
+    from collectors.current.dcinside import DcinsideAccessDenied
+    from orchestration import current_daily
+
+    monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
+    selected = date(2026, 9, 23)
+    _write_window(tmp_path, "google_news", [_event("web_news", "n", "2026-09-23T12:00:00Z")])
+    # A partially collected DC day: the refused source is left out entirely.
+    _write_window(
+        tmp_path,
+        "dcinside",
+        [_event("dcinside", "p", "2026-09-23T02:00:00Z")],
+        status="partial",
+    )
+    store = FileCollectionCursorStore(tmp_path / "data/raw/current/_state")
+    store.advance(source="google_news", window_end=datetime(2026, 9, 23, 15, 5, tzinfo=timezone.utc))
+    store.advance(source="dcinside", window_end=datetime(2026, 9, 23, 3, 0, tzinfo=timezone.utc))
+    calls = []
+
+    def refuse(**kwargs):
+        calls.append(kwargs["requested_window"])
+        raise DcinsideAccessDenied("403 Forbidden")
+
+    monkeypatch.setattr(current_daily, "collect_dcinside_raw", refuse)
+    catch_up = catch_up_current_day(
+        project_root=tmp_path, analysis_date=selected, source_mode="live"
+    )
+    assert len(calls) == 1
+    assert catch_up["unavailable_sources"] == {"dcinside": "403 Forbidden"}
+
+    finalized = finalize_current_day(
+        project_root=tmp_path,
+        analysis_date=selected,
+        unavailable_sources=catch_up["unavailable_sources"],
+    )
+    assert finalized["source_rows"] == {"google_news": 1, "dcinside": 0}
+    assert finalized["unavailable_sources"] == {"dcinside": "403 Forbidden"}
+    # The next window after access returns starts at the day boundary, not at the outage.
+    assert store.load("dcinside")["window_end"] == "2026-09-23T15:00:00Z"
+
+    with pytest.raises(ValueError, match="cannot be skipped"):
+        finalize_current_day(
+            project_root=tmp_path,
+            analysis_date=selected,
+            unavailable_sources={"google_news": "403"},
+        )
+
+
+def test_other_dcinside_errors_still_block_the_day(tmp_path, monkeypatch) -> None:
+    import requests
+
+    from orchestration import current_daily
+
+    _write_window(tmp_path, "google_news", [_event("web_news", "n", "2026-09-23T12:00:00Z")])
+
+    def fail(**kwargs):
+        raise requests.HTTPError("503")
+
+    monkeypatch.setattr(current_daily, "collect_dcinside_raw", fail)
+    with pytest.raises(requests.HTTPError):
+        catch_up_current_day(
+            project_root=tmp_path, analysis_date=date(2026, 9, 23), source_mode="live"
+        )
