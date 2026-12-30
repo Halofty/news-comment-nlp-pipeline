@@ -5,12 +5,21 @@ from pathlib import Path
 
 import streamlit as st
 
-from serving.presentation import format_analysis_rows
-from serving.repository import DEFAULT_ANALYSIS_ROW_LIMIT, load_dashboard_data
-from serving.snapshot import load_serving_snapshots
+from serving.presentation import format_analysis_rows, format_tones
+from serving.repository import (
+    DEFAULT_ANALYSIS_ROW_LIMIT,
+    load_current_analyses,
+    load_dashboard_data,
+)
+from serving.snapshot import (
+    load_current_run_summaries,
+    load_latest_provisional,
+    load_serving_snapshots,
+)
 
 
 DEFAULT_DSN = "postgresql://news_pipeline:news_pipeline_dev@postgres:5432/news_pipeline"
+SENTIMENT_LABELS = {"positive": "긍정", "neutral": "중립", "negative": "부정"}
 
 
 @st.cache_data(ttl=30)
@@ -23,9 +32,65 @@ def _load_database(dsn: str, analysis_version: str, row_limit: int) -> dict:
     )
 
 
+@st.cache_data(ttl=30)
+def _load_current_analyses(dsn: str, limit: int) -> list[dict]:
+    return load_current_analyses(dsn=dsn, limit=limit)
+
+
+def _render_current_analyses(rows: list[dict]) -> None:
+    by_date = {row["analysis_date"]: row for row in rows}
+    selected = st.selectbox("분석 날짜", options=list(by_date))
+    row = by_date[selected]
+    st.markdown(f"**{row['summary']}**")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**주요 토픽**")
+        st.markdown("\n".join(f"- {topic}" for topic in row["topics"]))
+        st.caption("키워드: " + ", ".join(row["keywords"]))
+    with right:
+        st.markdown("**감정 비율 (모델 추정치)**")
+        shares = row["sentiment_distribution"] or {}
+        for column, (key, label) in zip(st.columns(3), SENTIMENT_LABELS.items()):
+            column.metric(label, f"{float(shares.get(key, 0)) * 100:.0f}%")
+        st.caption(
+            "제목을 하나씩 센 값이 아니라 모델이 전체를 보고 어림한 값입니다. "
+            f"뉴스 제목만 분석하며 DC인사이드 글은 포함하지 않습니다. 모델: {row['model']}"
+        )
+    with st.expander("감정 근거"):
+        st.write("긍정: " + format_tones(row["positive_tones"]))
+        st.write("부정: " + format_tones(row["negative_tones"]))
+    if len(by_date) > 1:
+        st.markdown("**날짜별 감정 비율 (모델 추정치, %)**")
+        st.line_chart(
+            [
+                {
+                    "날짜": day,
+                    **{
+                        label: float((item["sentiment_distribution"] or {}).get(key, 0)) * 100
+                        for key, label in SENTIMENT_LABELS.items()
+                    },
+                }
+                for day, item in sorted(by_date.items())
+            ],
+            x="날짜",
+            y=list(SENTIMENT_LABELS.values()),
+            color=["#2a78d6", "#8a8a8a", "#d64545"],
+        )
+
+
 @st.cache_data(ttl=15)
 def _load_snapshots(root: str) -> list[dict]:
     return load_serving_snapshots(data_root=Path(root))
+
+
+@st.cache_data(ttl=15)
+def _load_current_summaries(root: str, limit: int) -> list[dict]:
+    return load_current_run_summaries(data_root=Path(root), limit=limit)
+
+
+@st.cache_data(ttl=15)
+def _load_provisional(root: str) -> dict | None:
+    return load_latest_provisional(data_root=Path(root))
 
 
 def main() -> None:
@@ -35,6 +100,15 @@ def main() -> None:
 
     dsn = os.getenv("POSTGRES_DSN", DEFAULT_DSN)
     snapshot_root = os.getenv("SERVING_SNAPSHOT_ROOT", "data/airflow-output")
+    current_summary_root = os.getenv(
+        "CURRENT_SUMMARY_ROOT", "data/airflow-output/current"
+    )
+    data_scope = st.sidebar.selectbox(
+        "데이터 범위",
+        options=["Current 2026", "Historical 2012"],
+        index=0,
+        help="Current 결과와 2012 archive 검증 결과를 섞지 않습니다.",
+    )
     version_labels = {
         "v3 (현재 감정·tone 분석)": "v3",
         "v2 (양극화 분석)": "v2",
@@ -61,11 +135,12 @@ def main() -> None:
     if st.button("데이터 새로고침"):
         st.cache_data.clear()
 
-    try:
-        data = _load_database(dsn, analysis_version, analysis_row_limit)
-    except Exception as error:
-        st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
-        data = None
+    data = None
+    if data_scope == "Historical 2012":
+        try:
+            data = _load_database(dsn, analysis_version, analysis_row_limit)
+        except Exception as error:
+            st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
 
     if data is not None:
         st.caption(f"표시 중인 분석 버전: {selected_version_label}")
@@ -110,6 +185,57 @@ def main() -> None:
         )
         with st.expander("Batch 실행 내역"):
             st.dataframe(data["batches"], width="stretch", hide_index=True)
+
+    if data_scope == "Current 2026":
+        st.subheader("일별 뉴스 분석")
+        try:
+            current_analyses = _load_current_analyses(dsn, analysis_row_limit)
+        except Exception as error:
+            st.error(f"PostgreSQL 결과를 읽지 못했습니다: {type(error).__name__}")
+        else:
+            if current_analyses:
+                _render_current_analyses(current_analyses)
+            else:
+                st.info("아직 저장된 일별 분석이 없습니다. 매일 00:10 이후 자동으로 추가됩니다.")
+
+        st.subheader("오늘 (잠정)")
+        provisional = _load_provisional(
+            os.getenv("CURRENT_PROVISIONAL_ROOT", "data/provisional/current")
+        )
+        if provisional is None:
+            st.info("아직 오늘의 잠정 데이터가 없습니다. current_raw_ingestion DAG가 30분마다 갱신합니다.")
+        else:
+            st.warning(
+                "잠정 수치입니다. completeness 검사 전 데이터이며 다음 날 00:10 확정본으로 교체됩니다."
+            )
+            provisional_rows = provisional.get("source_rows") or {}
+            columns = st.columns(4)
+            columns[0].metric("날짜", str(provisional.get("analysis_date")))
+            columns[1].metric("수집 기준 시각", str(provisional.get("built_until", ""))[11:16])
+            columns[2].metric("뉴스", f"{int(provisional_rows.get('google_news', 0)):,}건")
+            columns[3].metric("DC인사이드", f"{int(provisional_rows.get('dcinside', 0)):,}건")
+            with st.expander("source별 수집 현황"):
+                st.json(provisional.get("sources") or {}, expanded=True)
+
+        st.subheader("Current 일별 확정 실행")
+        current = _load_current_summaries(current_summary_root, analysis_row_limit)
+        if not current:
+            st.info("아직 current-run-summary.json이 없습니다. fixture DAG를 실행해 주세요.")
+        else:
+            latest_current = current[0]
+            source_rows = latest_current.get("source_rows") or {}
+            columns = st.columns(5)
+            columns[0].metric("분석 날짜", str(latest_current.get("analysis_date")))
+            columns[1].metric("Source mode", str(latest_current.get("source_mode")))
+            columns[2].metric("뉴스", f"{int(source_rows.get('google_news', 0)):,}건")
+            columns[3].metric("DC인사이드", f"{int(source_rows.get('dcinside', 0)):,}건")
+            columns[4].metric(
+                "LLM 상태",
+                str((latest_current.get("llm") or {}).get("submission_status", "unknown")),
+            )
+            for source, reason in (latest_current.get("unavailable_sources") or {}).items():
+                st.warning(f"{source} 없이 확정한 날짜입니다. 사이트가 접근을 거부했습니다: {reason}")
+            st.dataframe(current, width="stretch", hide_index=True)
 
     st.subheader("Airflow end-to-end 실행 snapshot")
     snapshots = _load_snapshots(snapshot_root)

@@ -344,6 +344,11 @@ def apply_llm_analysis_migrations(*, dsn: str, migrations_root: str | Path) -> N
     ]
     with psycopg.connect(dsn) as connection:
         with connection.cursor() as cursor:
+            # Mapped tasks run this at the same time and their ALTER TABLEs deadlock (2026-12-29);
+            # the lock is released when the transaction ends.
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('apply_llm_analysis_migrations'))"
+            )
             for path in paths:
                 cursor.execute(path.read_text(encoding="utf-8"))
 

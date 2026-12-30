@@ -67,7 +67,7 @@ def add_contract_columns(events: DataFrame) -> DataFrame:
         ),
         _error_when(
             ~F.coalesce(
-                F.col("source_name").isin("gdelt", "reddit", "web_news"),
+                F.col("source_name").isin("dcinside", "gdelt", "reddit", "web_news"),
                 F.lit(False),
             ),
             "INVALID_SOURCE_NAME",
