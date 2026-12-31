@@ -57,6 +57,9 @@ OpenAI API 프로젝트·환경변수와 Langfuse Cloud Japan의 실제 구성·
 [`briefings/date7/openai-langfuse-setup.md`](briefings/date7/openai-langfuse-setup.md)에
 있습니다.
 
+추가할 데이터 소스 후보(YouTube 댓글, 공시, 정책 발표, 언론사 RSS 등)의 비교와 현재 Google News 이용 조건 문제는
+[`planning/data-source-candidates.md`](planning/data-source-candidates.md)에 정리했습니다.
+
 MinIO 도입 범위와 bucket 구조는 [`architecture/object-storage.md`](architecture/object-storage.md)에 정리했습니다.
 실제 전체 데이터 복사와 자동 게시 수치는
 [`../analysis/reports/minio-data-migration-validation.md`](../analysis/reports/minio-data-migration-validation.md)에서 확인할 수 있습니다.
