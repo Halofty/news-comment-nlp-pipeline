@@ -14,7 +14,11 @@ from storage.data_lake import publish_artifact_if_enabled
 from storage.jsonl import write_jsonl
 from collectors.current.dcinside import DcinsideAccessDenied
 from collectors.current.models import CollectionWindow
-from orchestration.current_ingestion import collect_dcinside_raw, collect_google_news_raw
+from orchestration.current_ingestion import (
+    DCINSIDE_ENABLED,
+    collect_dcinside_raw,
+    collect_google_news_raw,
+)
 
 KST = ZoneInfo("Asia/Seoul")
 CURRENT_SOURCES = ("google_news", "dcinside")
@@ -166,6 +170,10 @@ def catch_up_current_day(
                     requested_window=window,
                     source_mode=source_mode,
                 )
+            elif not DCINSIDE_ENABLED:
+                # Only days with gaps get here: a day already fully collected keeps its posts.
+                unavailable[source] = "수집 중단"
+                break
             else:
                 try:
                     result = collect_dcinside_raw(

@@ -235,6 +235,10 @@ def collect_google_news_raw(
     return finalized
 
 
+# Off since 2026-12-31: the site answers 403. Set True to collect again.
+DCINSIDE_ENABLED = False
+
+
 def collect_dcinside_raw(
     *,
     project_root: Path,

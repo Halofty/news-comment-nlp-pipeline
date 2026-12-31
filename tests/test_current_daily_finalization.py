@@ -16,6 +16,11 @@ from orchestration.current_daily import (
 from storage.collection_cursor import FileCollectionCursorStore
 
 
+@pytest.fixture(autouse=True)
+def _dcinside_on(monkeypatch) -> None:
+    monkeypatch.setattr("orchestration.current_daily.DCINSIDE_ENABLED", True)
+
+
 def _event(source: str, source_id: str, event_time: str) -> dict:
     return {
         "event_id": stable_event_id(source, source_id),
@@ -322,6 +327,39 @@ def test_day_is_finalized_from_news_only_when_dcinside_refuses_access(
             analysis_date=selected,
             unavailable_sources={"google_news": "403"},
         )
+
+
+def test_dcinside_off_makes_no_request_and_keeps_fully_collected_days(tmp_path, monkeypatch) -> None:
+    from orchestration import current_daily
+
+    def fail(**kwargs):
+        raise AssertionError("DC Inside must not be requested while it is off")
+
+    monkeypatch.setenv("PIPELINE_STORAGE_BACKEND", "local")
+    monkeypatch.setattr(current_daily, "DCINSIDE_ENABLED", False)
+    monkeypatch.setattr(current_daily, "collect_dcinside_raw", fail)
+    selected = date(2026, 9, 23)
+    _write_window(tmp_path, "google_news", [_event("web_news", "n", "2026-09-23T12:00:00Z")])
+    _advance_cursors(tmp_path)
+
+    def run() -> dict:
+        catch_up = catch_up_current_day(
+            project_root=tmp_path, analysis_date=selected, source_mode="live"
+        )
+        return finalize_current_day(
+            project_root=tmp_path,
+            analysis_date=selected,
+            unavailable_sources=catch_up["unavailable_sources"],
+        )
+
+    news_only = run()
+    assert news_only["source_rows"] == {"google_news": 1, "dcinside": 0}
+    assert news_only["unavailable_sources"] == {"dcinside": "수집 중단"}
+
+    _write_window(tmp_path, "dcinside", [_event("dcinside", "p", "2026-09-23T12:00:00Z")])
+    collected = run()
+    assert collected["source_rows"] == {"google_news": 1, "dcinside": 1}
+    assert collected["unavailable_sources"] == {}
 
 
 def test_other_dcinside_errors_still_block_the_day(tmp_path, monkeypatch) -> None:

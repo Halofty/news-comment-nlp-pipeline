@@ -12,6 +12,7 @@ from collectors.current.dcinside import DcinsideAccessDenied
 from collectors.current.models import CollectionWindow
 from orchestration.current_daily import build_provisional_current_day
 from orchestration.current_ingestion import (
+    DCINSIDE_ENABLED,
     collect_dcinside_raw,
     collect_google_news_raw,
     resolve_collection_window,
@@ -99,7 +100,7 @@ with DAG(
         )
 
     collection_window = resolve_window()
-    [
-        collect_google_news(collection_window),
-        collect_dcinside(collection_window),
-    ] >> refresh_provisional(collection_window)
+    collections = [collect_google_news(collection_window)]
+    if DCINSIDE_ENABLED:
+        collections.append(collect_dcinside(collection_window))
+    collections >> refresh_provisional(collection_window)
